@@ -178,7 +178,10 @@ def install_hook(page, seen, diag):
         url = req.url
         low = url.lower()
 
-        if ".m3u8" in low:
+        # 心跳/上报请求常把 m3u8 塞在 query 参数里，必须排除，否则被当成视频清单
+        is_report = "alivereport" in low or "alive_information" in low or "/report/" in low
+
+        if ".m3u8" in low and not is_report:
             if any(r["url"] == url for r in seen):
                 return
             seen.append(
@@ -437,8 +440,15 @@ def do_login():
 
 
 def dedup_and_sort(seen):
-    """高清优先，并按课程 ID / 标题去重。"""
-    seen.sort(key=lambda r: (not r["is_hd"], r["url"]))
+    """真视频源优先 > 高清优先，并按课程 ID / 标题去重。"""
+    def rank(r):
+        u = r["url"].lower()
+        # 上报/心跳地址永不当视频源
+        is_report = "alivereport" in u or "alive_information" in u or "/report/" in u
+        # 真视频 CDN 域名优先（v-vod-k / vod / cost 等）
+        is_real_video = any(h in u for h in ("v-vod", "vod", "/video/", "m3u8"))
+        return (is_report, not is_real_video, not r["is_hd"], u)
+    seen = sorted(seen, key=rank)
     uniq = {}
     for r in seen:
         key = extract_id(r.get("page", "")) or sanitize(r.get("title", ""))[:40] or r["url"]
