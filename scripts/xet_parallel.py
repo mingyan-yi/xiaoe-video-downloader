@@ -270,7 +270,7 @@ def cmd_test(args):
 
 # ---------------------------------------------------------------- 并行下载
 
-def direct_audio_download(rec, cookies):
+def direct_audio_download(rec, cookies, name_prefix="001"):
     """音频直链（mp3/m4a/aac 等）单流下载，落盘到 downloads/。"""
     ch = cookie_header_from(cookies)
     url = rec["url"]
@@ -279,10 +279,10 @@ def direct_audio_download(rec, cookies):
     ext = url.lower().split("?")[0].rsplit(".", 1)[-1] or "mp3"
     if not xd.DOWNLOAD_DIR.exists():
         xd.DOWNLOAD_DIR.mkdir()
-    final = xd.DOWNLOAD_DIR / f"001_{title}.{ext}"
+    final = xd.DOWNLOAD_DIR / f"{name_prefix}_{title}.{ext}"
     i = 2
     while final.exists():
-        final = xd.DOWNLOAD_DIR / f"001_{title}_{i}.{ext}"
+        final = xd.DOWNLOAD_DIR / f"{name_prefix}_{title}_{i}.{ext}"
         i += 1
     log(f"\n[音频直链] 单流下载 {ext.upper()} ...")
     t0 = time.time()
@@ -306,14 +306,18 @@ def direct_audio_download(rec, cookies):
     return str(final)
 
 
-def parallel_download(rec, cookies, args):
-    """对一条已抓到的 m3u8 记录执行并行下载。rec/cookies 由抓取阶段提供。"""
+def parallel_download(rec, cookies, args, name_prefix="001"):
+    """对一条已抓到的 m3u8 记录执行并行下载。rec/cookies 由抓取阶段提供。
+
+    name_prefix：文件名前缀。单集下载用默认 "001"；批量下载传入真实序号（如 "03"），
+    否则每一节都会被命名成 001_ 互相覆盖，进度也无法按序号识别。
+    """
     # 音频直链课程：不走 HLS 流程，直接单流下载
     low_url = rec["url"].lower().split("?")[0]
     if rec.get("kind", "").startswith("audio-") or low_url.endswith(
         (".mp3", ".m4a", ".aac", ".wav", ".mka")
     ):
-        return direct_audio_download(rec, cookies)
+        return direct_audio_download(rec, cookies, name_prefix)
     origin = urllib.parse.urljoin(rec["page"], "/")
     ch = cookie_header_from(cookies)
     m3u8_url = rec["url"]
@@ -428,9 +432,9 @@ def parallel_download(rec, cookies, args):
     title = xd.sanitize(rec["title"])[:60] or xd.extract_id(rec["page"])
     if not xd.DOWNLOAD_DIR.exists():
         xd.DOWNLOAD_DIR.mkdir()
-    final = xd.DOWNLOAD_DIR / f"001_{title}.mp4"
+    final = xd.DOWNLOAD_DIR / f"{name_prefix}_{title}.mp4"
     if final.exists():
-        final = xd.DOWNLOAD_DIR / f"001_{title}_parallel.mp4"
+        final = xd.DOWNLOAD_DIR / f"{name_prefix}_{title}_parallel.mp4"
     cmd = [
         ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
         "-protocol_whitelist", "file,crypto",
@@ -626,7 +630,7 @@ def run_column_batch(page, ctx, url, args, seen_holder):
                 continue
             rec["title"] = c["title"]  # 目录标题更准
             try:
-                rc = parallel_download(rec, rec.get("cookies", []), BatchArgs())
+                rc = parallel_download(rec, rec.get("cookies", []), BatchArgs(), f"{c['no']:02d}")
                 if rc == 0:
                     done.add(c["no"])
                     save_batch_progress(done)
