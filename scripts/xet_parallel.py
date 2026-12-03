@@ -473,11 +473,14 @@ def cmd_download(args):
     return parallel_download(rec, cookies, args)
 
 
-def run_column_batch(page, ctx, url, args):
-    """粘贴的是专栏目录页：抓清单 → 用户确认 → 自动逐节下载。
+def run_column_batch(page, ctx, url, args, seen_holder):
+    """粘贴的是目录页（column/ecourse）：抓清单 → 用户确认 → 自动逐节下载。
 
     复用 xet_column 的核心函数（scroll_all / grab_one / progress），但直接跑在
     guided 模式已打开的浏览器会话里，无需重新登录。
+
+    seen_holder 必须传 guided 里 install_hook 装好的那个列表（holder["seen"]），
+    否则 grab_one 读到空列表会误判「没抓到媒体」——新装一个空列表是无效的空转。
     """
     import xet_column as xcol  # 惰性导入：xet_column 顶层 import 了本模块，避免循环依赖
 
@@ -527,6 +530,14 @@ def run_column_batch(page, ctx, url, args):
         }""",
         card_sel,
     )
+    # 清洗标题：ecourse 卡片 innerText 混进了「直播|支持回放|已学完」「视频|79分钟」等状态尾巴
+    for it in items:
+        t = it.get("title", "") or ""
+        t = re.split(r"\s*(?:直播|视频|音频)\s*\|", t)[0]       # 去状态尾巴
+        t = re.sub(r"\|\s*(?:已学完|支持回放).*$", "", t)        # 兼容状态在前
+        t = re.sub(r"^\d+[\.、]\s*", "", t).strip()              # 去开头课程序号（no 已经有）
+        it["title"] = t or (it.get("title") or "未命名")
+
     log(f"  下滑加载完成，共 {len(items)} 条")
 
     xcol.LINKS_JSON.write_text(
@@ -560,7 +571,22 @@ def run_column_batch(page, ctx, url, args):
     xd.DOWNLOAD_DIR = out_dir
     log(f"\n输出目录: {out_dir}")
 
-    done = xcol.load_progress()
+    # 进度按「输出文件夹」隔离，不再读全局 column_progress.json
+    # （否则坐禅专栏的 46 节进度会被 ecourse 误读，导致大批小节被当成已完成跳过）
+    batch_progress = out_dir / ".progress.json"
+
+    def load_batch_progress():
+        if batch_progress.exists():
+            try:
+                return set(json.loads(batch_progress.read_text(encoding="utf-8")))
+            except Exception:
+                pass
+        return set()
+
+    def save_batch_progress(d):
+        batch_progress.write_text(json.dumps(sorted(d), ensure_ascii=False, indent=2), encoding="utf-8")
+
+    done = load_batch_progress()
     for f in out_dir.glob("*.mp4"):
         m = re.match(r"(\d+)_", f.name)
         if m:
@@ -574,7 +600,6 @@ def run_column_batch(page, ctx, url, args):
         max_fragments = 0
         keep_work = False
 
-    seen_holder = []
     try:
         for k, c in enumerate(todos, 1):
             log("\n" + "=" * 60)
@@ -595,16 +620,16 @@ def run_column_batch(page, ctx, url, args):
 
             rec = xcol.grab_one(page, di, seen_holder, card_sel)
             if not rec:
-                log("  ! 没抓到媒体，跳过（重跑本目录网址可续传）")
-                done.add(c["no"])
-                xcol.save_progress(done)
+                log("  ! 没抓到媒体，跳过（重跑本目录网址可重试本节）")
+                # 失败不记入 done，重跑时才会重试；只清 hook 记录避免污染下一节
+                seen_holder.clear()
                 continue
             rec["title"] = c["title"]  # 目录标题更准
             try:
                 rc = parallel_download(rec, rec.get("cookies", []), BatchArgs())
                 if rc == 0:
                     done.add(c["no"])
-                    xcol.save_progress(done)
+                    save_batch_progress(done)
                     log(f"  ✓ 第 {c['no']} 节完成")
                 else:
                     log(f"  ! 第 {c['no']} 节下载返回 {rc}，重跑可续传")
@@ -619,8 +644,9 @@ def run_column_batch(page, ctx, url, args):
     finally:
         xd.DOWNLOAD_DIR = old_dd  # 恢复全局输出目录，不影响后续单集下载
 
+    n_mp4 = len(list(out_dir.glob("*.mp4")))
     log("\n" + "=" * 60)
-    log(f"批量结束。完成 {len(done)} 节，成片在: {out_dir}")
+    log(f"批量结束。本目录成片 {n_mp4} 节（本次完成 {len(done)} 节记录），位置: {out_dir}")
     log("=" * 60)
 
 
@@ -697,7 +723,7 @@ def cmd_guided(args):
                 # 目录页（专栏 column / 课程详情 ecourse）：自动批量模式（先出清单确认再下）
                 if "/p/course/column/" in url or "/p/course/ecourse/" in url:
                     ensure_alive()
-                    run_column_batch(holder["page"], holder["ctx"], url, args)
+                    run_column_batch(holder["page"], holder["ctx"], url, args, holder["seen"])
                     log("\n>>> 本节处理完毕，浏览器仍开着，可继续粘贴下一个网址。")
                     continue
 
