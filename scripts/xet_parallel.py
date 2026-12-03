@@ -481,51 +481,65 @@ def run_column_batch(page, ctx, url, args):
     """
     import xet_column as xcol  # 惰性导入：xet_column 顶层 import 了本模块，避免循环依赖
 
-    log(">>> 检测到专栏目录页，自动进入批量模式 ...")
+    is_ecourse = "/ecourse/" in url
+    log(">>> 检测到课程目录页，自动进入批量模式 ..." if is_ecourse else ">>> 检测到专栏目录页，自动进入批量模式 ...")
     try:
         page.goto(url, wait_until="domcontentloaded", timeout=60000)
     except Exception as e:
         log(f"  ! 打开目录页失败: {e}")
         return
 
-    # 等目录卡片出现（登录态短期，可能要用户在浏览器里重新登录这个商品）
+    # 卡片选择器：专栏是 .content-box，ecourse 详情页可能是 catalog/item 等，自动探测
+    CARD_SELS = [".content-box", "[class*='catalog'] [class*='item']", "[class*='chapter']", "[class*='lesson']", "[class*='section'] [class*='item']"]
+    card_sel = CARD_SELS[0]
     ok = False
     for i in range(150):
-        try:
-            if page.locator(".content-box").count() > 0:
-                log(f"  [{i*2}s] 目录已加载")
-                ok = True
-                break
-        except Exception:
-            pass
+        for sel in CARD_SELS:
+            try:
+                n = page.locator(sel).count()
+                if n >= 2:  # 至少 2 个才像目录（避免单个播放器被当卡片）
+                    card_sel = sel
+                    log(f"  [{i*2}s] 目录已加载（{sel}，{n} 个）")
+                    ok = True
+                    break
+            except Exception:
+                pass
+        if ok:
+            break
         time.sleep(2)
     if not ok:
         log("  ! 等待目录加载超时。请在弹出的浏览器里登录后，重新粘贴目录网址。")
+        log("  ! 若已登录仍超时，把浏览器里课程列表区域的截图发我，我按实际结构改选择器。")
         return
 
-    total = xcol.scroll_all(page)
-    log(f"  下滑加载完成，共 {total} 条")
-
+    total = xcol.scroll_all(page, card_sel)
+    # 重新抽取（下滑后可能加载出更多卡片）
     items = page.evaluate(
-        """() => {
-            const boxes = Array.from(document.querySelectorAll('.content-box'));
+        """(sel) => {
+            const boxes = Array.from(document.querySelectorAll(sel));
             return boxes.map((b, i) => {
-                const t = b.querySelector('.content-title');
-                const tag = b.querySelector('.course-tag');
-                return {
-                    index: i,
-                    title: (t ? t.innerText : '').trim(),
-                    type: (tag ? tag.innerText : '').trim()
-                };
+                let t = b.querySelector('.content-title, [class*="title"], h3, h4');
+                let title = (t ? t.innerText : b.innerText || '').trim().replace(/\\s+/g,' ').slice(0,80);
+                let tagEl = b.querySelector('.course-tag, [class*="tag"]');
+                let tag = (tagEl ? tagEl.innerText : '').trim();
+                return { index: i, title: title, type: tag };
             });
-        }"""
+        }""",
+        card_sel,
     )
+    log(f"  下滑加载完成，共 {len(items)} 条")
+
     xcol.LINKS_JSON.write_text(
         json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8"
     )
 
-    videos = [it for it in items if it.get("type") == "视频"]
-    log(f"\n清单共 {len(items)} 条，其中视频 {len(videos)} 条（图文自动跳过）:")
+    # 专栏按 "视频" 标签过滤；ecourse 详情页标签不一定标准，全部当视频试
+    if is_ecourse:
+        videos = items
+        log(f"\n清单共 {len(items)} 条（课程详情页，逐节尝试）:")
+    else:
+        videos = [it for it in items if it.get("type") == "视频"]
+        log(f"\n清单共 {len(items)} 条，其中视频 {len(videos)} 条（图文自动跳过）:")
     for it in videos:
         log(f"  {it['index'] + 1:3d}. {it['title'][:50]}")
 
@@ -551,7 +565,8 @@ def run_column_batch(page, ctx, url, args):
         m = re.match(r"(\d+)_", f.name)
         if m:
             done.add(int(m.group(1)))
-    todos = [c for c in xcol.load_courses() if c["no"] not in done]
+    # 直接用刚抓到的清单构建待下载列表（不依赖 column_links.json，兼容 ecourse）
+    todos = [{"no": it["index"] + 1, "title": it["title"]} for it in videos if it["index"] + 1 not in done]
     log(f"待下载: {len(todos)} 节（已完成 {len(done)} 节自动跳过）")
 
     class BatchArgs:
@@ -569,15 +584,16 @@ def run_column_batch(page, ctx, url, args):
             if di is None:
                 log("  ! 找不到对应卡片，跳过")
                 continue
-            if "/video/" in page.url or "/column/" not in page.url:
+            # 不在目录页了就回去（点卡片可能跳到 /video/ 子页）
+            if page.url.rstrip("/") != url.rstrip("/"):
                 try:
                     page.goto(url, wait_until="domcontentloaded", timeout=60000)
                     page.wait_for_timeout(2500)
-                    xcol.scroll_all(page)
+                    xcol.scroll_all(page, card_sel)
                 except Exception as e:
                     log(f"  ! 回目录失败: {e}")
 
-            rec = xcol.grab_one(page, di, seen_holder)
+            rec = xcol.grab_one(page, di, seen_holder, card_sel)
             if not rec:
                 log("  ! 没抓到媒体，跳过（重跑本目录网址可续传）")
                 done.add(c["no"])
@@ -597,7 +613,7 @@ def run_column_batch(page, ctx, url, args):
             try:
                 page.goto(url, wait_until="domcontentloaded", timeout=60000)
                 page.wait_for_timeout(2000)
-                xcol.scroll_all(page)
+                xcol.scroll_all(page, card_sel)
             except Exception:
                 pass
     finally:
@@ -678,8 +694,8 @@ def cmd_guided(args):
                 log(f"  (已自动拆出 {len(urls)} 个网址，逐个处理)")
 
             for url in urls:
-                # 专栏目录页：自动批量模式（先出清单确认再下）
-                if "/p/course/column/" in url:
+                # 目录页（专栏 column / 课程详情 ecourse）：自动批量模式（先出清单确认再下）
+                if "/p/course/column/" in url or "/p/course/ecourse/" in url:
                     ensure_alive()
                     run_column_batch(holder["page"], holder["ctx"], url, args)
                     log("\n>>> 本节处理完毕，浏览器仍开着，可继续粘贴下一个网址。")

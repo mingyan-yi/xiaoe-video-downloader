@@ -67,8 +67,8 @@ def safe_name(title, no):
     return f"{no:02d}_{s[:60]}"
 
 
-def scroll_all(page):
-    cards = page.locator(".content-box")
+def scroll_all(page, selector=".content-box"):
+    cards = page.locator(selector)
     stall = 0
     for i in range(30):
         n = cards.count()
@@ -89,9 +89,9 @@ def scroll_all(page):
     return cards.count()
 
 
-def grab_one(page, card_index, seen_holder):
+def grab_one(page, card_index, seen_holder, selector=".content-box"):
     """点第 card_index 张卡片，等视频页加载，从 hook 里取一条 m3u8 + 标题 + cookies。"""
-    cards = page.locator(".content-box")
+    cards = page.locator(selector)
     if cards.count() <= card_index:
         return None
     seen_holder.clear()
