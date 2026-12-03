@@ -2,10 +2,10 @@
 name: xiaoe-video-downloader
 display_name: 小鹅通视频下载器
 display_name_en: Xiaoe Video Downloader
-description: 下载小鹅通（xet.citv.cn / h5.xet.pomoho.com / xiaoeknow.com）课程为本地文件，视频课输出 MP4，音频课直接下载 mp3/m4a。支持单集、并行加速（5-7倍）、整个专栏批量下载（自动处理下滑翻页与断点续传）。当用户想下载/备份小鹅通课程、抓取 m3u8、批量下载某个专栏或课程列表、把已购课程存到本地离线观看时应使用本技能。仅用于下载用户本人有权访问的课程作个人离线备份。
+description: 下载小鹅通（xet.citv.cn / h5.xet.pomoho.com / xiaoeknow.com）课程为本地文件，视频课输出 MP4，音频课直接下载 mp3/m4a。支持单集、并行加速（5-7倍）、整个专栏批量下载（自动处理下滑翻页与断点续传）、直播回放（混淆 m3u8 的两种真实媒体形式）。当用户想下载/备份小鹅通课程、抓取 m3u8、批量下载某个专栏或课程列表、把已购课程存到本地离线观看时应使用本技能。仅用于下载用户本人有权访问的课程作个人离线备份。
 description_zh: 下载小鹅通课程为本地文件：视频课输出 MP4、音频课输出 mp3/m4a；单集下载、8连接并行加速（5-7倍）、整个专栏批量（自动下滑翻页、逐节抓新鲜签名、断点续传）。用 Playwright 驱动真实浏览器登录，网络层监听带签名的 m3u8 与音频直链，Python 多线程直取 AES-128 加密分片，ffmpeg 本地解密封装。适合备份本人已购课程供离线学习。
 description_en: Download Xiaoe-tech (小鹅通) course videos to local MP4. Supports single lessons, 8-connection parallel acceleration (5-7x), and whole-column batch download with auto scroll-pagination and resume. Drives a real browser via Playwright for login, intercepts signed m3u8 at the network layer, fetches AES-128 encrypted fragments in parallel, and muxes locally with ffmpeg. For personal offline backup of courses you are entitled to access.
-version: 1.0.1
+version: 1.1.0
 agent_created: true
 ---
 
@@ -123,10 +123,14 @@ uv run python xet_column.py --url "<专栏URL>" --out 我的专栏  # 自定义�
 
 12. **音频课要单独适配（v1.0.1 踩坑）**：`/p/course/audio/` 页面属于**另一个商品**，登录态不通用，可能需重新扫码；播放器常无显眼按钮，`try_click_play` 已加 `<audio>` / xgplayer 选择器 + JS `media.play()` 兜底；`install_hook` 同时抓 m3u8 与 mp3/m4a/aac 直链（kind 字段区分），抓到音频直链时 `parallel_download` 分流到单流直接下载（不走 HLS 解密）。「没抓到」时脚本会自动打印页面发过的媒体请求清单，先看这个再定位。
 
+13. **直播回放是「假 m3u8」（v1.1.0 关键修复）**：`/p/course/ecourse/` 里标着「直播｜支持回放」的小节，抓到的是 `confusion_index/xxx.m3u8`，正文是 `[xiaoe]...` 混淆串（约 47KB），不是播放列表。播放器在 JS/WASM 里解密，解密结果**不再走网络**，所以单纯抓包拿不到真清单。实测浏览器最终按两种形式请求真实媒体：① `playlist.f3_0.ts?start=..&end=..` —— 整个 TS 文件的**字节区间**，服务端支持标准 `Range`，直接按 8MiB 一段并行拉完、顺序拼接即可（275MB 实测 18 秒）；② 编号 TS `1942946328_<随机串>_<序号>.ts` —— 文件名随机无法推算，需拖动 `video.currentTime` 按 40 秒一跳扫全片，把所有分片请求逼出来，再按序号排序并行下载。`install_hook` 记录所有 `.ts` 请求 URL 和请求头，`grab_one` 据此分流到 `range_download` / `segment_list_download`。**注意**：判断「截获的是 m3u8」必须以 `#EXTM3U` 开头，只判断「包含」会把 hls.js 源码包当成清单。
+14. **ecourse 目录的三个坑**：① 小节真实 DOM 是 `#catalogue_scroll_item.sections_list_item`，早期用 `[class*='section'] [class*='item']` 会把底部导航「店铺/分享」混进清单（9 条变 13 条）；② 小节列表会滚到吸顶章节头 `.chapter_info--sticky` 下面，Playwright 判定「被遮挡」拒绝点击，必须先 JS `el.click()`、失败再 force click；③ 回到目录页章节会重新折叠，不能死记卡片序号，要按标题重新定位。章节头判定也要兼容「神经心理学概论」+「8小节」两个节点拼起来的写法（不一定有括号）。
+15. **引导模式支持 `reload`**：改完脚本不用重开浏览器，输入 `reload` 会重新加载三个模块并给当前页面重装钩子（本文件以 `__main__` 运行，不能直接 reload 自己，需导入一份正常模块名的实例再按函数绑定）。
+
 ## 资源
 
-- `scripts/xet_downloader.py` — 基础模块：浏览器会话、登录、m3u8 监听、自动重连、yt-dlp 下载（其他脚本都 import 它）
-- `scripts/xet_parallel.py` — 并行加速版：8 连接直取分片 + ffmpeg 解密封装；`guided` / `download` / `test` 三个子命令
+- `scripts/xet_downloader.py` — 基础模块：浏览器会话、登录、媒体请求监听（含直播回放的 TS 请求与请求头）、自动重连
+- `scripts/xet_parallel.py` — 并行加速版：8 连接直取 HLS 分片 / TS 字节区间 / 编号 TS 分片 + ffmpeg 封装；`guided` / `download` / `test` 三个子命令
 - `scripts/xet_column.py` — 专栏批量：读清单 → 逐节点进去现抓现下 → 断点续传
 - `scripts/probe_column.py` — 专栏目录探测：下滑加载全部 → 生成标题清单
 - `scripts/bootstrap.sh` — 一次性装齐依赖与 Chromium 内核

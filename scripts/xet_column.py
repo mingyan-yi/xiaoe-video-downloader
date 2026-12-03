@@ -17,6 +17,7 @@ import json
 import re
 import sys
 import time
+import urllib.parse
 from pathlib import Path
 
 import xet_downloader as xd
@@ -89,20 +90,63 @@ def scroll_all(page, selector=".content-box"):
     return cards.count()
 
 
+def click_card(loc):
+    """点目录卡片（小节）。
+
+    踩过的坑：ecourse 的目录列表会滚到"吸顶的章节标题"底下
+    （.chapter_info--sticky / #chapter_scroll_box 覆盖在小节上方），
+    Playwright 的可点击性检查会判定 "div ... intercepts pointer events"，
+    于是一直重试到 8 秒超时，一节课都点不进去。
+    对策：先用 JS 直接触发 click（不做遮挡检测），不行再 force click，最后才普通点击。
+    """
+    for how in ("js", "force"):
+        try:
+            if how == "js":
+                loc.evaluate("el => el.click()")
+            else:
+                loc.click(timeout=5000, force=True)
+            return how
+        except Exception:
+            continue
+    try:
+        loc.click(timeout=6000)
+        return "normal"
+    except Exception:
+        return ""
+
+
 def grab_one(page, card_index, seen_holder, selector=".content-box"):
     """点第 card_index 张卡片，等视频页加载，从 hook 里取一条 m3u8 + 标题 + cookies。"""
     cards = page.locator(selector)
     if cards.count() <= card_index:
         return None
     seen_holder.clear()
+    xd.LAST_MEDIA_HEADERS.clear()
+    xd.SEGMENT_URLS.clear()
     before = page.url
     try:
-        cards.nth(card_index).click(timeout=8000)
-        # 等跳转到视频页
-        for _ in range(20):
+        how = click_card(cards.nth(card_index))
+        if not how:
+            log("  ! 卡片点不动（被吸顶章节头遮挡）")
+        # 等跳转：专栏是 /video/v_xxx，ecourse 小节的路径不一定是这个，
+        # 所以只要「网址变了」或「已经抓到媒体地址」就认为进去了，别死等固定路径。
+        moved = False
+        for _ in range(14):
             page.wait_for_timeout(700)
-            if "/video/v_" in page.url and page.url != before:
+            if page.url != before or seen_holder:
+                moved = True
                 break
+        if not moved and how == "js":
+            # JS click 有时点不中 Vue 绑的事件，换真实鼠标事件（强制）再试一次
+            try:
+                cards.nth(card_index).click(timeout=6000, force=True)
+            except Exception:
+                pass
+            for _ in range(10):
+                page.wait_for_timeout(700)
+                if page.url != before or seen_holder:
+                    moved = True
+                    break
         page.wait_for_timeout(5000)
         # 尝试点播放
         try:
@@ -113,10 +157,87 @@ def grab_one(page, card_index, seen_holder, selector=".content-box"):
     except Exception as e:
         log(f"  ! 点击/跳转失败: {e}")
 
+    # 直播回放的字节区间请求可能在点播放后几秒才发出来，多给一点时间
+    if not xd.SEGMENT_URLS:
+        page.wait_for_timeout(6000)
+
+    # 直播回放：抓到的 m3u8 可能是 [xiaoe] 混淆串，真清单由播放器 JS 解密。
+    # 从所有 frame 里捞钩子截获的解密结果。
+    plays = []
+    for fr in page.frames:
+        try:
+            plays += fr.evaluate("() => window.__xetPlaylists || []")
+        except Exception:
+            pass
+
+    # 编号 TS 分片模式：URL 里没有 start/end，播放器逐片请求随机文件名的 TS。
+    # 这种只能靠拖动进度条把全部分片请求逼出来（时长 172 分钟，按 40 秒一跳）。
+    if xd.SEGMENT_URLS and not plays:
+        first_q = urllib.parse.parse_qs(urllib.parse.urlsplit(xd.SEGMENT_URLS[0]).query)
+        if "start" not in first_q and "end" not in first_q:
+            try:
+                dur = page.evaluate(
+                    "() => { const v=document.querySelector('video'); "
+                    "return v && isFinite(v.duration) ? v.duration : 0; }"
+                )
+            except Exception:
+                dur = 0
+            if dur and dur < 100000:
+                before_n = len(xd.SEGMENT_URLS)
+                for t in range(0, int(dur), 40):
+                    try:
+                        page.evaluate(
+                            "(t) => { const v=document.querySelector('video'); "
+                            "if (v) v.currentTime = t; }", t
+                        )
+                    except Exception:
+                        pass
+                    page.wait_for_timeout(550)
+                    if len(xd.SEGMENT_URLS) > 2000:
+                        break
+                log(f"  (拖动进度条：{before_n} → {len(xd.SEGMENT_URLS)} 个分片)")
+
     records = xd.dedup_and_sort(seen_holder) if seen_holder else []
     if not records:
         return None
     rec = dict(records[0])
+    if plays:
+        # 可能同时截到主清单和子清单：选分片最多的那份（子清单）
+        best = max(plays, key=lambda t: t.count("#EXTINF"))
+        rec["playlist_body"] = best
+        log(f"  (截获 {len(plays)} 份播放清单，选用 {best.count('#EXTINF')} 个分片的那份，"
+            f"{len(best)} 字节)")
+        log(f"  (清单开头: {best[:160]!r})")
+        try:
+            dump = "\n\n===== PLAYLIST =====\n\n".join(plays)
+            (xd.BASE / "decrypted_playlist.txt").write_text(dump, encoding="utf-8")
+        except Exception:
+            pass
+    if xd.LAST_MEDIA_HEADERS:
+        rec["seg_headers"] = dict(xd.LAST_MEDIA_HEADERS)
+    if xd.SEGMENT_URLS:
+        log(f"  (抓到 {len(xd.SEGMENT_URLS)} 条真实分片请求，例: {xd.SEGMENT_URLS[0][:110]})")
+        if not plays:
+            # 直播回放：没有可解析的 m3u8，但播放器在按字节区间请求同一个 TS 文件。
+            # 去掉 start/end 参数，得到整文件 URL，交给 range_download 并行拉取。
+            u = xd.SEGMENT_URLS[0]
+            parts = urllib.parse.urlsplit(u)
+            pairs = urllib.parse.parse_qsl(parts.query, keep_blank_values=True)
+            if any(k.lower() in ("start", "end") for k, _ in pairs):
+                query = [(k, v) for k, v in pairs if k.lower() not in ("start", "end")]
+                base_ts = urllib.parse.urlunsplit(
+                    (parts.scheme, parts.netloc, parts.path,
+                     urllib.parse.urlencode(query), parts.fragment)
+                )
+                rec["kind"] = "ts-range"
+                rec["url"] = base_ts
+                log("  (直播回放：改用 TS 字节区间直取)")
+            else:
+                # 编号 TS 分片：随机文件名，无法推算，只能用抓到的完整列表
+                rec["kind"] = "ts-list"
+                rec["url"] = u
+                rec["segments"] = list(xd.SEGMENT_URLS)
+                log(f"  (直播回放：编号 TS 分片，共 {len(rec['segments'])} 个)")
     if not rec.get("title") or xp.is_placeholder_title(rec["title"]):
         real = xp.extract_real_title(page, page.url, max_wait=8)
         if real:

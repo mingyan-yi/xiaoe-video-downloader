@@ -54,6 +54,11 @@ CAPTURE_JSON = BASE / "captured.json"
 COOKIE_FILE = BASE / "cookies.txt"
 DOWNLOAD_DIR = BASE / "downloads"
 
+# 直播回放专用：播放器在前端把「[xiaoe] 混淆串」解密成真 m3u8，
+# 钩子截获后放这里，供并行下载器直接消费。
+LAST_MEDIA_HEADERS = {}     # 实际分片请求带过去的头（Referer/Origin 等校验用）
+SEGMENT_URLS = []           # 实际分片 URL（用于推断相对地址基准 / 诊断）
+
 
 def log(msg):
     print(msg, flush=True)
@@ -174,6 +179,50 @@ def export_cookies(ctx):
 def install_hook(page, seen, diag):
     """监听所有媒体相关请求；m3u8 与音频直链单独留存完整信息。"""
 
+    # 直播回放的 m3u8 是「[xiaoe]...」混淆串，播放器在 JS 里解密，
+    # 解密结果不会再次走网络（所以单纯抓包只能抓到混淆串）。
+    # 这里在页面里挂钩三种常见入口：Blob URL / fetch / XHR，
+    # 只要解密后的文本含 #EXTM3U 就存进 window.__xetPlaylists。
+    page.add_init_script(
+        """(() => {
+            window.__xetPlaylists = window.__xetPlaylists || [];
+            const push = t => {
+                try {
+                    if (!t || typeof t !== 'string') return;
+                    // 必须以 #EXTM3U 开头。只判断"包含"会把 hls.js 源码包（里面也有这个字符串）
+                    // 当成播放清单，真清单反而被覆盖掉。
+                    const s = t.replace(/^\\uFEFF/, '').trimStart();
+                    if (s.startsWith('#EXTM3U') && window.__xetPlaylists.indexOf(s) < 0) {
+                        window.__xetPlaylists.push(s);
+                    }
+                } catch (e) {}
+            };
+            try {
+                const co = URL.createObjectURL;
+                URL.createObjectURL = function (b) {
+                    try { if (b && b.text) b.text().then(push); } catch (e) {}
+                    return co.apply(this, arguments);
+                };
+                const of = window.fetch;
+                window.fetch = async function () {
+                    const r = await of.apply(this, arguments);
+                    try {
+                        const ct = (r.headers && r.headers.get && r.headers.get('content-type')) || '';
+                        if (/mpegurl|m3u8/i.test(ct)) r.clone().text().then(push);
+                    } catch (e) {}
+                    return r;
+                };
+                const os = XMLHttpRequest.prototype.send;
+                XMLHttpRequest.prototype.send = function () {
+                    this.addEventListener('load', function () {
+                        try { push(this.responseText); } catch (e) {}
+                    });
+                    return os.apply(this, arguments);
+                };
+            } catch (e) {}
+        })();"""
+    )
+
     def on_request(req):
         url = req.url
         low = url.lower()
@@ -215,6 +264,14 @@ def install_hook(page, seen, diag):
             )
             log(f"  [音频直链.{ext}] {url[:170]}")
             return
+
+        # 直播回放的真实分片请求：记下 URL 与完整请求头，
+        # 后面用同样的 Referer/Origin/Cookie 去直取，避免 CDN 403/400。
+        if ".ts?" in low or low.endswith(".ts") or "/ts/" in low:
+            if not LAST_MEDIA_HEADERS:
+                LAST_MEDIA_HEADERS.update({k.lower(): v for k, v in req.headers.items()})
+            if url not in SEGMENT_URLS and len(SEGMENT_URLS) < 5000:
+                SEGMENT_URLS.append(url)
 
         if len(diag) < 40 and any(
             hint in low

@@ -157,16 +157,27 @@ def capture_fresh(course_url):
     return best, cookies
 
 
-def http_get(url, referer, cookie_header, timeout=30):
-    req = urllib.request.Request(
-        url,
-        headers={
-            "User-Agent": UA,
-            "Referer": referer,
-            **({"Cookie": cookie_header} if cookie_header else {}),
-        },
-    )
+def http_get(url, referer, cookie_header, timeout=30, extra_headers=None):
+    headers = {
+        "User-Agent": UA,
+        "Referer": referer,
+        **({"Cookie": cookie_header} if cookie_header else {}),
+    }
+    if extra_headers:
+        # 直播回放的分片会校验 Referer/Origin/X-*，把浏览器实发的头带过去
+        headers.update(extra_headers)
+    req = urllib.request.Request(url, headers=headers)
     return urllib.request.urlopen(req, timeout=timeout).read()
+
+
+def clean_seg_headers(h):
+    """复用浏览器请求头，但去掉会导致二次请求失败的 hop-by-hop / 条件头。"""
+    drop = {
+        "range", "accept-encoding", "content-length", "connection", "host",
+        "if-none-match", "if-modified-since", "if-range", "te", "trailer",
+        "sec-fetch-mode", "sec-fetch-site", "sec-fetch-dest", "sec-fetch-user",
+    }
+    return {k: v for k, v in (h or {}).items() if k.lower() not in drop}
 
 
 def parse_media_playlist(body_text, base_url):
@@ -193,9 +204,9 @@ def parse_media_playlist(body_text, base_url):
     return key_line, frags
 
 
-def get_media_playlist(m3u8_url, referer, cookie_header):
+def get_media_playlist(m3u8_url, referer, cookie_header, extra_headers=None):
     """取媒体清单；若给的是主清单则选最高带宽的子清单。"""
-    body = http_get(m3u8_url, referer, cookie_header).decode("utf-8", "ignore")
+    body = http_get(m3u8_url, referer, cookie_header, extra_headers=extra_headers).decode("utf-8", "ignore")
     if "#EXT-X-STREAM-INF" in body:
         best_bw, best_uri = -1, None
         prev = None
@@ -211,7 +222,7 @@ def get_media_playlist(m3u8_url, referer, cookie_header):
         if best_uri:
             child = urllib.parse.urljoin(m3u8_url, best_uri)
             log(f"  主清单 → 选最高带宽子清单 ({best_bw//1000}kbps)")
-            return get_media_playlist(child, referer, cookie_header)
+            return get_media_playlist(child, referer, cookie_header, extra_headers=extra_headers)
     return body
 
 
@@ -306,12 +317,258 @@ def direct_audio_download(rec, cookies, name_prefix="001"):
     return str(final)
 
 
+def range_download(rec, cookies, args, name_prefix="001"):
+    """直播回放专用：播放器按字节区间请求一个完整 TS 文件，这里并行按区间整文件拉取。
+
+    小鹅通直播回放的 m3u8 是 [xiaoe] 混淆串，但浏览器实际发出的是
+    `playlist.f3_0.ts?start=...&end=...` 这种字节区间请求。
+    实测该文件支持标准 HTTP Range，且是未加密的标准 MPEG-TS，
+    所以直接 8MiB 一段并行拉完、顺序拼接、ffmpeg 无损封装 MP4 即可。
+    """
+    import urllib.error
+
+    url = rec["url"]
+    headers = clean_seg_headers(rec.get("seg_headers"))
+    headers.setdefault("User-Agent", UA)
+    if rec.get("page"):
+        headers.setdefault("Referer", urllib.parse.urljoin(rec["page"], "/"))
+
+    log("\n[直播回放] 按字节区间直取 TS 文件 ...")
+    try:
+        req = urllib.request.Request(url, headers={**headers, "Range": "bytes=0-0"})
+        with urllib.request.urlopen(req, timeout=30) as resp:
+            cr = resp.headers.get("Content-Range", "")
+            if cr and "/" in cr:
+                total = int(cr.rsplit("/", 1)[1])
+            else:
+                total = int(resp.headers.get("Content-Length", "0"))
+    except Exception as e:
+        log(f"! 无法取得 TS 文件总大小: {e}")
+        return 1
+    if total <= 0:
+        log("! TS 文件总大小为 0，放弃")
+        return 1
+    log(f"  文件总大小 {total/1048576:.0f} MiB")
+
+    chunk_size = 8 * 1024 * 1024
+    chunks = []
+    for i, start in enumerate(range(0, total, chunk_size)):
+        end = min(start + chunk_size, total) - 1
+        chunks.append((i, start, end))
+
+    course_key = xd.extract_id(rec["page"]) or xd.sanitize(rec["title"])[:30] or "course"
+    work = WORK / course_key
+    chunk_dir = work / "ts_chunks"
+    chunk_dir.mkdir(parents=True, exist_ok=True)
+
+    def fetch_chunk(item):
+        i, start, end = item
+        dest = chunk_dir / f"chunk_{i:05d}.bin"
+        want = end - start + 1
+        if dest.exists() and dest.stat().st_size == want:
+            return i, 0, None
+        try:
+            req = urllib.request.Request(url, headers={**headers, "Range": f"bytes={start}-{end}"})
+            data = urllib.request.urlopen(req, timeout=120).read()
+            if len(data) != want:
+                return i, 0, f"长度不符 {len(data)} != {want}"
+            dest.write_bytes(data)
+            return i, len(data), None
+        except Exception as e:
+            try:
+                if dest.exists():
+                    dest.unlink()
+            except Exception:
+                pass
+            return i, 0, f"{type(e).__name__}: {e}"
+
+    workers = max(2, args.workers)
+    log(f"  并行拉取 {len(chunks)} 个区间（{workers} 连接）...")
+    t0 = time.time()
+    fails = []
+    for round_no in (1, 2):
+        todo = chunks if round_no == 1 else [chunks[i] for i in fails]
+        if round_no == 2:
+            if not fails:
+                break
+            log(f"  第 1 轮有 {len(fails)} 段失败，重试 ...")
+        fails = []
+        got = skipped = 0
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for idx, size, err in ex.map(fetch_chunk, todo):
+                if err:
+                    fails.append(idx)
+                    log(f"  ! 区间 {idx} 失败: {err}")
+                elif size == 0:
+                    skipped += 1
+                else:
+                    got += 1
+        if not fails:
+            break
+    if fails:
+        log(f"! {len(fails)} 个区间两次尝试均失败，重跑可续传")
+        return 1
+    log(f"  区间下载完成: 新取 {got} 段 / 续传跳过 {skipped} 段，"
+        f"耗时 {(time.time()-t0)/60:.1f} 分钟")
+
+    ts_path = work / "video.ts"
+    if not ts_path.exists() or ts_path.stat().st_size != total:
+        log("  顺序拼接为完整 TS ...")
+        with ts_path.open("wb") as out:
+            for i, _, _ in chunks:
+                out.write((chunk_dir / f"chunk_{i:05d}.bin").read_bytes())
+
+    title = xd.sanitize(rec["title"])[:60] or xd.extract_id(rec["page"])
+    if not xd.DOWNLOAD_DIR.exists():
+        xd.DOWNLOAD_DIR.mkdir()
+    final = xd.DOWNLOAD_DIR / f"{name_prefix}_{title}.mp4"
+    if final.exists():
+        final = xd.DOWNLOAD_DIR / f"{name_prefix}_{title}_parallel.mp4"
+
+    log("  ffmpeg 无损封装为 mp4 ...")
+    ffmpeg = resolve_ffmpeg()
+    cmd = [
+        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+        "-i", str(ts_path), "-c", "copy", "-bsf:a", "aac_adtstoasc",
+        "-movflags", "+faststart", str(final),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        cmd = [c for c in cmd if c != "-bsf:a" and c != "aac_adtstoasc"]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        log("! 封装失败:\n" + (res.stderr or "")[-1200:])
+        return 1
+    log(f"\n✓ 完成: {final}  ({final.stat().st_size/1048576:.0f} MiB)")
+    if not args.keep_work:
+        try:
+            subprocess.run(
+                ["osascript", "-e",
+                 f'tell application "Finder" to delete (POSIX file "{work}" as alias)'],
+                capture_output=True, text=True, timeout=30,
+            )
+        except Exception:
+            pass
+    return 0
+
+
+def segment_list_download(rec, cookies, args, name_prefix="001"):
+    """直播回放的另一种形式：编号 TS 分片（文件名里带随机串，无法推算，只能用抓到的列表）。"""
+    urls = list(dict.fromkeys(rec.get("segments") or []))
+    if not urls:
+        log("! 编号 TS 分片列表为空")
+        return 1
+
+    def seg_index(u):
+        m = re.search(r"_(\d+)\.ts(?:[?#]|$)", u)
+        return int(m.group(1)) if m else 0
+    urls.sort(key=seg_index)
+
+    headers = clean_seg_headers(rec.get("seg_headers"))
+    headers.setdefault("User-Agent", UA)
+    origin = urllib.parse.urljoin(rec["page"], "/") if rec.get("page") else ""
+    if origin:
+        headers.setdefault("Referer", origin)
+    ch = cookie_header_from(cookies)
+
+    log(f"\n[直播回放] 编号 TS 分片，共 {len(urls)} 个（{urls[0][:100]}）")
+    course_key = xd.extract_id(rec["page"]) or xd.sanitize(rec["title"])[:30] or "course"
+    work = WORK / course_key
+    seg_dir = work / "ts_segments"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+
+    def fetch_one(pair):
+        i, u = pair
+        dest = seg_dir / f"seg_{i:06d}.ts"
+        if dest.exists() and dest.stat().st_size > 0:
+            return i, 0, None
+        try:
+            data = http_get(u, origin, ch, timeout=90, extra_headers=headers)
+            dest.write_bytes(data)
+            return i, len(data), None
+        except Exception as e:
+            try:
+                if dest.exists():
+                    dest.unlink()
+            except Exception:
+                pass
+            return i, 0, f"{type(e).__name__}: {e}"
+
+    items = list(enumerate(urls))
+    t0 = time.time()
+    fails = []
+    for round_no in (1, 2):
+        todo = items if round_no == 1 else [items[i] for i in fails]
+        if round_no == 2:
+            if not fails:
+                break
+            log(f"  第 1 轮有 {len(fails)} 片失败，重试 ...")
+        fails = []
+        got = skipped = 0
+        with ThreadPoolExecutor(max_workers=max(2, args.workers)) as ex:
+            for idx, size, err in ex.map(fetch_one, todo):
+                if err:
+                    fails.append(idx)
+                    log(f"  ! seg_{idx:06d} 失败: {err}")
+                elif size == 0:
+                    skipped += 1
+                else:
+                    got += 1
+        if not fails:
+            break
+    if fails:
+        log(f"! {len(fails)} 个分片两次尝试均失败，重跑可续传")
+        return 1
+    log(f"  分片下载完成: 新取 {got} / 跳过 {skipped}，耗时 {(time.time()-t0)/60:.1f} 分钟")
+
+    ts_path = work / "video.ts"
+    log("  顺序拼接为完整 TS ...")
+    with ts_path.open("wb") as out:
+        for i in range(len(urls)):
+            out.write((seg_dir / f"seg_{i:06d}.ts").read_bytes())
+
+    title = xd.sanitize(rec["title"])[:60] or xd.extract_id(rec["page"])
+    if not xd.DOWNLOAD_DIR.exists():
+        xd.DOWNLOAD_DIR.mkdir()
+    final = xd.DOWNLOAD_DIR / f"{name_prefix}_{title}.mp4"
+    if final.exists():
+        final = xd.DOWNLOAD_DIR / f"{name_prefix}_{title}_parallel.mp4"
+    log("  ffmpeg 无损封装为 mp4 ...")
+    ffmpeg = resolve_ffmpeg()
+    cmd = [ffmpeg, "-y", "-hide_banner", "-loglevel", "error", "-i", str(ts_path),
+           "-c", "copy", "-bsf:a", "aac_adtstoasc", "-movflags", "+faststart", str(final)]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        cmd = [c for c in cmd if c not in ("-bsf:a", "aac_adtstoasc")]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        log("! 封装失败:\n" + (res.stderr or "")[-1200:])
+        return 1
+    log(f"\n✓ 完成: {final}  ({final.stat().st_size/1048576:.0f} MiB)")
+    if not args.keep_work:
+        try:
+            subprocess.run(
+                ["osascript", "-e",
+                 f'tell application "Finder" to delete (POSIX file "{work}" as alias)'],
+                capture_output=True, text=True, timeout=30,
+            )
+        except Exception:
+            pass
+    return 0
+
+
 def parallel_download(rec, cookies, args, name_prefix="001"):
     """对一条已抓到的 m3u8 记录执行并行下载。rec/cookies 由抓取阶段提供。
 
     name_prefix：文件名前缀。单集下载用默认 "001"；批量下载传入真实序号（如 "03"），
     否则每一节都会被命名成 001_ 互相覆盖，进度也无法按序号识别。
     """
+    # 直播回放：抓到的是播放器按字节区间请求 TS 的痕迹，走专用整文件直取
+    if rec.get("kind") == "ts-range":
+        return range_download(rec, cookies, args, name_prefix)
+    if rec.get("kind") == "ts-list":
+        return segment_list_download(rec, cookies, args, name_prefix)
+
     # 音频直链课程：不走 HLS 流程，直接单流下载
     low_url = rec["url"].lower().split("?")[0]
     if rec.get("kind", "").startswith("audio-") or low_url.endswith(
@@ -324,8 +581,29 @@ def parallel_download(rec, cookies, args, name_prefix="001"):
     ffmpeg = resolve_ffmpeg()
 
     log("\n[1/5] 拉取播放清单 ...")
-    body = get_media_playlist(m3u8_url, origin, ch)
-    key_line, frags = parse_media_playlist(body, m3u8_url)
+    seg_headers = clean_seg_headers(rec.get("seg_headers"))
+    body = rec.get("playlist_body") or ""
+    if body:
+        log("  (使用浏览器解密出的真实播放清单)")
+        if "#EXT-X-STREAM-INF" in body:
+            best_bw, best_uri, prev = -1, None, None
+            for ln in body.splitlines():
+                ln = ln.strip()
+                if ln.startswith("#EXT-X-STREAM-INF"):
+                    m = re.search(r"BANDWIDTH=(\d+)", ln)
+                    prev = int(m.group(1)) if m else 0
+                elif ln and not ln.startswith("#") and prev is not None:
+                    if prev >= best_bw:
+                        best_bw, best_uri = prev, ln
+                    prev = None
+            if best_uri:
+                child = urllib.parse.urljoin(rec.get("seg_base") or m3u8_url, best_uri)
+                log(f"  主清单 → 选最高带宽子清单 ({best_bw//1000}kbps)")
+                body = get_media_playlist(child, origin, ch, extra_headers=seg_headers)
+    else:
+        body = get_media_playlist(m3u8_url, origin, ch)
+    base_for_seg = rec.get("seg_base") or m3u8_url
+    key_line, frags = parse_media_playlist(body, base_for_seg)
     if args.max_fragments:
         frags = frags[: args.max_fragments]
     n = len(frags)
@@ -340,7 +618,7 @@ def parallel_download(rec, cookies, args, name_prefix="001"):
     # 预取 AES 解密 key 存本地（只请求一次；ffmpeg 直接打开远程 key 会报错）
     if key_line:
         m = re.search(r'URI="([^"]+)"', key_line)
-        key_data = http_get(m.group(1), origin, ch)
+        key_data = http_get(m.group(1), origin, ch, extra_headers=seg_headers)
         if len(key_data) != 16:
             log(f"! AES key 异常: 拿到 {len(key_data)} 字节（应为 16）。响应前 120 字节:")
             log("  " + key_data[:120].decode("utf-8", "ignore"))
@@ -362,7 +640,7 @@ def parallel_download(rec, cookies, args, name_prefix="001"):
         if dest.exists() and dest.stat().st_size > 0:
             return idx, 0, None
         try:
-            data = http_get(u, origin, ch, timeout=60)
+            data = http_get(u, origin, ch, timeout=60, extra_headers=seg_headers)
             dest.write_bytes(data)
             return idx, len(data), None
         except Exception as e:
@@ -488,6 +766,16 @@ def run_column_batch(page, ctx, url, args, seen_holder):
     """
     import xet_column as xcol  # 惰性导入：xet_column 顶层 import 了本模块，避免循环依赖
 
+    # 同时把日志写到文件：终端窗口一关就看不到，排查"哪节为什么没下到"全靠它。
+    _logf = xd.BASE / "batch_run.log"
+    def log(msg):
+        globals()["log"](msg)
+        try:
+            with _logf.open("a", encoding="utf-8") as f:
+                f.write(f"{time.strftime('%H:%M:%S')} {msg}\n")
+        except Exception:
+            pass
+
     is_ecourse = "/ecourse/" in url
     log(">>> 检测到课程目录页，自动进入批量模式 ..." if is_ecourse else ">>> 检测到专栏目录页，自动进入批量模式 ...")
     try:
@@ -499,24 +787,58 @@ def run_column_batch(page, ctx, url, args, seen_holder):
     # 卡片选择器：专栏是 .content-box；ecourse 是「章节(chapter) > 小节」两级结构，
     # 小节条目在 catalog/item 一类容器里。**绝不能把 [class*='chapter'] 当卡片**——
     # 它是章节容器，innerText 是「开班仪式(1小节)」这种标题，会把 2 个章节误当小节。
-    CARD_SELS = [".content-box", "[class*='catalog'] [class*='item']",
-                 "[class*='lesson']", "[class*='section'] [class*='item']"]
+    # 顺序很重要：页面刚打开时底部导航也会命中 [class*='section'] [class*='item']，
+    # 曾因此把「店铺/分享」当成小节，清单从 9 条变成 13 条。
+    # 这里用日志里确认过的真实 DOM：小节是 #catalogue_scroll_item.sections_list_item。
+    CARD_SELS = (["#catalogue_scroll_item", ".sections_list_item",
+                  "[class*='catalog'] [class*='item']"]
+                 if is_ecourse else
+                 [".content-box", "[class*='catalog'] [class*='item']", "[class*='lesson']"])
 
     def expand_chapters():
-        """展开 ecourse 里折叠的章节。判断依据：章节 innerText 若已含「01. xxx」小节行，
-        说明已展开，跳过；只有标题行（如「神经心理学概论(8小节)」）的才点击展开。"""
+        """展开 ecourse 里折叠的章节。
+
+        踩过的坑：早期版本要求章节文本里出现「(8小节)」这种带括号的写法才点击，
+        但真实 DOM 常常是「神经心理学概论」+「8小节」两个节点拼起来的，括号根本不出现，
+        于是一个章节都展不开、只看到默认展开的第一章 → 清单里只剩 1 条。
+        现在放宽：文本里只要有「N小节/N节/N课时/N讲/N个内容」就算章节头；
+        已展开的靠「是否存在 01. 这样的节目录行」判断，避免把展开的又点回去。
+        """
         try:
             n = page.evaluate(
                 """() => {
                     let clicked = 0;
-                    document.querySelectorAll('[class*="chapter"], [class*="section"]').forEach(el => {
+                    const countRe = /\\d+\\s*(小节|节|课时|讲|个内容|个视频)/;
+                    const lessonRe = /^(?:\\d+[.、]|第\\s*\\d+\\s*(?:节|课|讲))/;
+                    document.querySelectorAll(
+                        '[class*="chapter"], [class*="section"], [class*="catalog"], [class*="dir"], [class*="menu"]'
+                    ).forEach(el => {
+                        // aria-label 明确写着"收起"说明已经展开，点了反而会收回去
+                        if (/收起|collapse/i.test(el.getAttribute('aria-label') || '')) return;
+                        if (el.__xetClicked) return;          // 同一轮内别重复点
+                        const raw = el.innerText || '';
+                        const t = raw.replace(/\\s+/g, ' ').trim();
+                        if (!t || t.length > 300) return;
+                        if (!countRe.test(t)) return;
+                        const lines = raw.split('\\n').map(s => s.trim()).filter(Boolean);
+                        if (lines.some(l => lessonRe.test(l))) return;  // 已展开，点了会收起
+                        // 点最内层那个"标题"节点，避免点到大容器没反应
+                        let target = el;
+                        el.querySelectorAll('*').forEach(k => {
+                            const kt = (k.innerText || '').trim();
+                            if (kt && kt.length < t.length && kt.length <= 40 && k.childElementCount <= 2) target = k;
+                        });
+                        el.__xetClicked = true;
+                        try { target.click(); clicked++; } catch (e) {}
+                    });
+                    // 「展开全部 / 查看全部」这类按钮（只扫按钮和少量可疑节点，避免遍历整页 span/div 卡住）
+                    document.querySelectorAll('button, a, [class*="expand"], [class*="more"], [class*="unfold"]').forEach(el => {
+                        if (el.__xetClicked) return;
                         const t = (el.innerText || '').trim();
-                        if (!t || t.length > 400) return;
-                        if (!/[(（]\\s*\\d+\\s*小节\\s*[)）]/.test(t)) return;
-                        const lines = t.split('\\n').map(s => s.trim()).filter(Boolean);
-                        const hasLessonLine = lines.some(l => /^\\d+[.、]\\s*\\S/.test(l));
-                        if (hasLessonLine) return;   // 已展开，别点（点了会收起）
-                        try { el.click(); clicked++; } catch (e) {}
+                        if (t && t.length <= 8 && /^(展开全部|全部展开|查看全部|展开更多|展开)$/.test(t)) {
+                            el.__xetClicked = true;
+                            try { el.click(); clicked++; } catch (e) {}
+                        }
                     });
                     return clicked;
                 }"""
@@ -526,6 +848,93 @@ def run_column_batch(page, ctx, url, args, seen_holder):
                 page.wait_for_timeout(2000)
         except Exception:
             pass
+
+    def deep_load(sel):
+        """把目录彻底加载出来。
+
+        踩过的坑：早期只做 window.scrollTo(0, document.body.scrollHeight)，
+        但 ecourse 的目录常在右侧独立的滚动容器里（页面本身不滚），
+        window 滚动等于没滚 → 只有首屏那几条被渲染出来。
+        现在改成：反复把"最后一张卡片"scrollIntoView，并把它的所有可滚动祖先滚到底。
+        """
+        last_n, stall = -1, 0
+        for i in range(24):
+            try:
+                n = page.locator(sel).count()
+            except Exception:
+                n = 0
+            if n == last_n:
+                stall += 1
+                if stall >= 3:
+                    break
+            else:
+                stall = 0
+            last_n = n
+            try:
+                page.evaluate(
+                    """(sel) => {
+                        const els = document.querySelectorAll(sel);
+                        if (!els.length) return;
+                        const last = els[els.length - 1];
+                        try { last.scrollIntoView({block: 'center'}); } catch (e) {}
+                        let p = last.parentElement;
+                        while (p) {
+                            if (p.scrollHeight > p.clientHeight + 20) p.scrollTop = p.scrollHeight;
+                            p = p.parentElement;
+                        }
+                        window.scrollTo(0, document.body.scrollHeight);
+                    }""",
+                    sel,
+                )
+            except Exception:
+                pass
+            page.wait_for_timeout(1000)
+            if is_ecourse and i in (1, 3, 6, 9):
+                expand_chapters()
+        return last_n
+
+    def dump_catalog(tag):
+        """抓不到内容时把目录区 HTML 存下来，方便下次精确定位选择器。"""
+        try:
+            html = page.evaluate(
+                """() => {
+                    const els = Array.from(document.querySelectorAll(
+                        '[class*="catalog"], [class*="chapter"], [class*="dir"]'
+                    )).filter(e => (e.innerText || '').trim().length > 0);
+                    if (!els.length) return document.body.outerHTML.slice(0, 400000);
+                    let outer = els[0];
+                    for (const e of els) { if (e.contains(outer)) outer = e; }
+                    return outer.outerHTML.slice(0, 400000);
+                }"""
+            )
+            p = xd.BASE / f"catalog_dump_{tag}.html"
+            p.write_text(html, encoding="utf-8")
+            log(f"  （已存页面结构 {p.name}，用于排错）")
+        except Exception:
+            pass
+
+    def locate_card(title):
+        """按标题在目录里找对应卡片的 DOM 序号（取"包含该标题的最小元素"，
+        避免匹配到包着整章的大容器）。找不到返回 -1。"""
+        try:
+            return page.evaluate(
+                """([sel, title]) => {
+                    const norm = s => (s || '').replace(/\\s+/g, '');
+                    const want = norm(title);
+                    if (!want) return -1;
+                    const els = Array.from(document.querySelectorAll(sel));
+                    let best = -1, bestLen = 1e9;
+                    els.forEach((e, i) => {
+                        const t = norm(e.innerText);
+                        if (!t || !t.includes(want)) return;
+                        if (t.length < bestLen) { bestLen = t.length; best = i; }
+                    });
+                    return best;
+                }""",
+                [card_sel, title],
+            )
+        except Exception:
+            return -1
 
     if is_ecourse:
         expand_chapters()
@@ -554,7 +963,24 @@ def run_column_batch(page, ctx, url, args, seen_holder):
         log("  ! 若是多章节课程，请在浏览器里把每个章节标题点开（让小节显示出来）再重粘。")
         return
 
-    total = xcol.scroll_all(page, card_sel)
+    # 展开折叠章节 + 深度滚动（目录可能在自己的滚动容器里，滚 window 无效）
+    total = deep_load(card_sel)
+
+    # 兜底：ecourse 若还是只有 1 条，换其它候选选择器各试一遍，取条数最多的
+    if is_ecourse and total < 2:
+        for sel in CARD_SELS:
+            if sel == card_sel:
+                continue
+            try:
+                n = page.locator(sel).count()
+            except Exception:
+                n = 0
+            if n > total:
+                log(f"  (换用选择器 {sel}，{n} 个)")
+                card_sel, total = sel, n
+                total = deep_load(card_sel)
+        if total < 2:
+            dump_catalog("ecourse")
     # 重新抽取（下滑后可能加载出更多卡片）
     items = page.evaluate(
         """(sel) => {
@@ -572,13 +998,22 @@ def run_column_batch(page, ctx, url, args, seen_holder):
     # 清洗标题 + 剔除章节头噪音（「xxx(8小节)」这种不是小节）
     cleaned = []
     for it in items:
-        t = (it.get("title") or "").strip()
+        raw_t = (it.get("title") or "").strip()
+        # 章节头判定：以「N小节/N课时/N个内容」结尾，且开头不是「01.」这种小节序号。
+        # 早期只认带括号的写法，导致「神经心理学概论 8小节」被当成一个小节混进清单。
+        is_head = (re.search(r"\d+\s*(小节|课时|个内容|讲)\s*[)）]?\s*$", raw_t)
+                   and not re.match(r"^\d+[\.、]", raw_t))
+        t = raw_t
         t = re.split(r"\s*(?:直播|视频|音频)\s*\|", t)[0]       # 去状态尾巴
         t = re.sub(r"\|\s*(?:已学完|支持回放).*$", "", t)        # 兼容状态在前
         t = re.sub(r"^\d+[\.、]\s*", "", t).strip()              # 去开头课程序号（no 已经有）
-        if not t or re.search(r"[(（]\s*\d+\s*小节\s*[)）]", t) \
+        # 底部导航/页签兜底：早期一次误把「店铺/分享」混进清单，清单从 9 条变 13 条
+        junk_ui = {"店铺", "分享", "详情", "目录", "个人中心", "店铺主页", "关注我们",
+                   "店铺信息", "意见反馈", "课程互动", "出座感官", "返回", "首页"}
+        if is_head or not t \
+                or (is_ecourse and (len(t) <= 3 or t in junk_ui)) \
                 or re.fullmatch(r"(已学完|未开始|学习中|未命名|无|直播|视频|音频)", t):
-            continue                                            # 章节头/纯状态词/空标题丢弃
+            continue                                            # 章节头/导航/状态词/空标题丢弃
         it["title"] = t
         it["index"] = len(cleaned)                              # 重排序号，保证与卡片位置对齐
         cleaned.append(it)
@@ -589,6 +1024,8 @@ def run_column_batch(page, ctx, url, args, seen_holder):
     if is_ecourse and len(items) < 2:
         log("  ! 只识别到 1 个小节，章节可能没展开。若课程有更多小节，"
             "请在浏览器里点开章节标题（让小节显示出来）后重新粘贴网址。")
+        if total < 2:
+            dump_catalog("ecourse")
 
     xcol.LINKS_JSON.write_text(
         json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8"
@@ -613,7 +1050,6 @@ def run_column_batch(page, ctx, url, args, seen_holder):
         return
     out_name = parts[1] if len(parts) > 1 else "专栏课程"
 
-    dom_index = {it["index"] + 1: pos for pos, it in enumerate(items)}
     out_dir = xd.DOWNLOAD_DIR / out_name
     if not out_dir.exists():
         out_dir.mkdir(parents=True, exist_ok=True)
@@ -655,22 +1091,39 @@ def run_column_batch(page, ctx, url, args, seen_holder):
             log("\n" + "=" * 60)
             log(f"[{k}/{len(todos)}] 第 {c['no']} 节: {c['title']}")
             log("=" * 60)
-            di = dom_index.get(c["no"])
-            if di is None:
-                log("  ! 找不到对应卡片，跳过")
-                continue
-            # 不在目录页了就回去（点卡片可能跳到 /video/ 子页）
+
+            # 点进小节会离开目录页；回来时章节会重新折叠，所以不能死记"第几张卡片"，
+            # 一律按标题重新定位（否则会点到章节标题上，或者干脆点错一节）。
             if page.url.rstrip("/") != url.rstrip("/"):
                 try:
                     page.goto(url, wait_until="domcontentloaded", timeout=60000)
                     page.wait_for_timeout(2500)
-                    xcol.scroll_all(page, card_sel)
                 except Exception as e:
                     log(f"  ! 回目录失败: {e}")
 
+            di = locate_card(c["title"])
+            if di < 0:
+                if is_ecourse:
+                    expand_chapters()
+                deep_load(card_sel)
+                di = locate_card(c["title"])
+            if di < 0:
+                log("  ! 目录里找不到这一节，跳过（重跑会再试）")
+                continue
+
+            card_text = ""
+            try:
+                card_text = page.locator(card_sel).nth(di).evaluate(
+                    "el => (el.innerText || '').replace(/\\s+/g, ' ').slice(0, 80)"
+                )
+            except Exception:
+                pass
+            log(f"  · 点击卡片 #{di}: {card_text}")
+
             rec = xcol.grab_one(page, di, seen_holder, card_sel)
             if not rec:
-                log("  ! 没抓到媒体，跳过（重跑本目录网址可重试本节）")
+                log(f"  ! 没抓到媒体（卡片#{di}；当前网址 {page.url[:120]}；"
+                    f"hook 记录 {len(seen_holder)} 条），跳过，重跑可重试本节")
                 # 失败不记入 done，重跑时才会重试；只清 hook 记录避免污染下一节
                 seen_holder.clear()
                 continue
@@ -685,12 +1138,6 @@ def run_column_batch(page, ctx, url, args, seen_holder):
                     log(f"  ! 第 {c['no']} 节下载返回 {rc}，重跑可续传")
             except Exception as e:
                 log(f"  ! 第 {c['no']} 节下载异常: {e}")
-            try:
-                page.goto(url, wait_until="domcontentloaded", timeout=60000)
-                page.wait_for_timeout(2000)
-                xcol.scroll_all(page, card_sel)
-            except Exception:
-                pass
     finally:
         xd.DOWNLOAD_DIR = old_dd  # 恢复全局输出目录，不影响后续单集下载
 
@@ -757,6 +1204,26 @@ def cmd_guided(args):
             if raw.lower() in ("q", "quit", "exit", "退出"):
                 log("退出。浏览器现在可以关闭了。")
                 break
+            if raw.lower() in ("reload", "r", "重载"):
+                # 改完脚本不用重开浏览器：把三个模块的顶层代码重新执行一遍。
+                # 注意本文件是以 __main__ 运行的，不能直接 reload 自己（会触发 main 递归），
+                # 所以导入一份正常模块名的实例，再按需把函数绑定到当前命名空间。
+                try:
+                    import importlib
+                    importlib.reload(xd)
+                    importlib.reload(xcol) if "xcol" in globals() else None
+                    mod = importlib.import_module("xet_parallel")
+                    importlib.reload(mod)
+                    for _k in ("run_column_batch", "parallel_download", "get_media_playlist",
+                               "parse_media_playlist", "http_get", "clean_seg_headers",
+                               "direct_audio_download", "cmd_download"):
+                        if hasattr(mod, _k):
+                            globals()[_k] = getattr(mod, _k)
+                    xd.install_hook(holder["page"], holder["seen"], holder["diag"])
+                    log("✓ 已重载脚本代码，浏览器不用重开。")
+                except Exception as e:
+                    log(f"! 重载失败: {e}（请按 q 退出后重新双击）")
+                continue
             if not raw:
                 continue
             # 修复「两个网址粘在一起」：...mode=0https://... 中间没有分隔符时切开
