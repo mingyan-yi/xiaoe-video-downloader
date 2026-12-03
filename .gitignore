@@ -1,0 +1,15 @@
+# Python
+__pycache__/
+*.pyc
+.venv/
+
+# 运行时数据（登录态、下载产物、临时分片）
+browser_session/
+downloads/
+parallel_work/
+column_links.json
+column_progress.json
+*.log
+
+# 系统文件
+.DS_Store

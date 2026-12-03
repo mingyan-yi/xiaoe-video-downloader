@@ -1,0 +1,625 @@
+#!/usr/bin/env python3
+"""
+小鹅通视频下载器 · 并行加速版（实验性，v2）
+==========================================
+
+原理：原版走单条 ffmpeg 流式拉取，速度被源站「每连接限速」卡在 ~5-6x。
+实测（2026-12-02）：串行单连接 ~561 KiB/s，6 连接并行 ~3048 KiB/s，
+加速比 5.4x —— 源站按连接限速，并行有效。
+
+流程：① 浏览器抓新鲜 m3u8（复用原版会话）→ ② Python 多线程并行 HTTP
+直取全部分片（AES 加密态落盘，支持断点续传）→ ③ 生成指向本地分片/key
+的清单 → ④ ffmpeg 只做本地解密 + 无损封装 mp4。
+注意：不用 yt-dlp 下分片（它把本地子清单误判为主清单）、不用 ffmpeg 走
+网络（crypto 协议嵌套 https 会丢失自定义 headers）——HTTP 与解密彻底分离。
+
+复用原版 xet_downloader.py 的登录会话 / 抓取 / 命名逻辑（只 import，不修改）。
+
+用法
+----
+  # 1) 先测并行是否有用（约 1 分钟，给出加速比结论）:
+  python3 xet_parallel.py test "课程视频页URL"
+
+  # 2) 并行下载（默认 8 个连接）:
+  python3 xet_parallel.py download "课程视频页URL"
+
+  # 3) 冒烟测试：只下前 60 个分片验证全流程:
+  python3 xet_parallel.py download "URL" --max-fragments 60
+
+  # 可选: --workers 12（并行连接数，默认 8）
+"""
+
+import argparse
+import json
+import math
+import re
+import shutil
+import subprocess
+import sys
+import time
+import urllib.parse
+import urllib.request
+from concurrent.futures import ThreadPoolExecutor
+from pathlib import Path
+
+SCRIPT_DIR = Path(__file__).resolve().parent   # 脚本所在目录，用于找同目录模块
+sys.path.insert(0, str(SCRIPT_DIR))
+import xet_downloader as xd  # noqa: E402  只复用，不修改
+
+# 数据目录与 xet_downloader 保持一致（都读 XET_DATA_DIR）
+BASE = xd.BASE
+WORK = BASE / "parallel_work"
+UA = (
+    "Mozilla/5.0 (Macintosh; Intel Mac OS X 10_15_7) AppleWebKit/537.36 "
+    "(KHTML, like Gecko) Chrome/159.0.0.0 Safari/537.36"
+)
+
+
+def log(msg):
+    print(msg, flush=True)
+
+
+def resolve_ffmpeg():
+    cmd = shutil.which("ffmpeg")
+    if not cmd:
+        try:
+            import imageio_ffmpeg
+
+            cmd = imageio_ffmpeg.get_ffmpeg_exe()
+        except Exception:
+            cmd = None
+    if not cmd:
+        log("! 找不到 ffmpeg，请先: uv pip install imageio-ffmpeg")
+        sys.exit(1)
+    return cmd
+
+
+def is_placeholder_title(t):
+    """判断是否是浏览器的占位标题（页面还没加载完时的 Loading <网址>）。"""
+    if not t:
+        return True
+    low = t.strip().lower()
+    return (
+        low.startswith("loading")
+        or low.startswith("正在加载")
+        or "http://" in low
+        or "https://" in low
+        or len(t.strip()) < 2
+    )
+
+
+def extract_real_title(page, url="", max_wait=12):
+    """等待并提取课程真实标题。
+
+    课程页是 SPA，domcontentloaded 时 page.title() 常是占位的 'Loading <网址>'。
+    这里轮询等待真实标题，再从 DOM / og:title 兜底，最后才用视频 ID。
+    """
+    title = ""
+    deadline = time.time() + max_wait
+    while time.time() < deadline:
+        try:
+            t = (page.title() or "").strip()
+        except Exception:
+            t = ""
+        if not is_placeholder_title(t):
+            title = t
+            break
+        page.wait_for_timeout(1000)
+
+    # DOM 兜底：从常见课程标题元素/og:title 里找
+    if is_placeholder_title(title):
+        for js in [
+            "() => document.querySelector('h1')?.innerText?.trim() || ''",
+            "() => document.querySelector('meta[property=\"og:title\"]')?.content?.trim() || ''",
+            "() => document.querySelector('[class*=\"course-title\"],[class*=\"course-name\"],[class*=\"lesson-title\"]')?.innerText?.trim() || ''",
+        ]:
+            try:
+                t = (page.evaluate(js) or "").strip()
+                if not is_placeholder_title(t):
+                    title = t
+                    break
+            except Exception:
+                pass
+
+    # 最后兜底：视频 ID（绝不再用 Loading <网址> 当文件名）
+    if is_placeholder_title(title):
+        vid = xd.extract_id(url)
+        title = f"课程视频 {vid}" if vid else "未命名课程"
+        log(f"  ! 未取到真实标题，暂用: {title}")
+    return title
+
+
+def capture_fresh(course_url):
+    """用原版的无头抓取拿一条新鲜的（带签名）高清 m3u8 + 标题 + cookies。"""
+    seen, diag = [], []
+    with xd.sync_playwright() as p:
+        ctx = xd.launch_context(p, headless=True)
+        page = ctx.new_page()
+        xd.install_hook(page, seen, diag)
+        page.goto(course_url, wait_until="domcontentloaded", timeout=60000)
+        page.wait_for_timeout(8000)
+        if xd.try_click_play(page):
+            page.wait_for_timeout(8000)
+        title = extract_real_title(page, course_url)
+        for r in seen:
+            # 强制覆盖占位标题（原来只填空，Loading 文本会残留）
+            if is_placeholder_title(r["title"]):
+                r["title"] = title
+        cookies = ctx.cookies()
+        ctx.close()
+
+    recs = xd.dedup_and_sort(seen)
+    if not recs:
+        log("! 没抓到 m3u8/音频（可能未登录或播放未触发）。先运行原版 login/guided 确认。")
+        sys.exit(1)
+    best = recs[0]
+    log(f"✓ 抓到高清 m3u8（标题: {best['title'][:40]}）")
+    return best, cookies
+
+
+def http_get(url, referer, cookie_header, timeout=30):
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": UA,
+            "Referer": referer,
+            **({"Cookie": cookie_header} if cookie_header else {}),
+        },
+    )
+    return urllib.request.urlopen(req, timeout=timeout).read()
+
+
+def parse_media_playlist(body_text, base_url):
+    """解析媒体清单，返回 (key_line 绝对化或 None, [(duration, 绝对分片URL), ...])。"""
+    lines = body_text.splitlines()
+    key_line = None
+    frags = []
+    pending = None
+    for ln in lines:
+        ln = ln.strip()
+        if not ln:
+            continue
+        if ln.startswith("#EXT-X-KEY") and key_line is None:
+            m = re.search(r'URI="([^"]+)"', ln)
+            if m:
+                abs_uri = urllib.parse.urljoin(base_url, m.group(1))
+                key_line = ln.replace(m.group(1), abs_uri)
+        elif ln.startswith("#EXTINF"):
+            m = re.search(r":([\d.]+)", ln)
+            pending = float(m.group(1)) if m else 0.0
+        elif not ln.startswith("#"):
+            frags.append((pending or 0.0, urllib.parse.urljoin(base_url, ln)))
+            pending = None
+    return key_line, frags
+
+
+def get_media_playlist(m3u8_url, referer, cookie_header):
+    """取媒体清单；若给的是主清单则选最高带宽的子清单。"""
+    body = http_get(m3u8_url, referer, cookie_header).decode("utf-8", "ignore")
+    if "#EXT-X-STREAM-INF" in body:
+        best_bw, best_uri = -1, None
+        prev = None
+        for ln in body.splitlines():
+            ln = ln.strip()
+            if ln.startswith("#EXT-X-STREAM-INF"):
+                m = re.search(r"BANDWIDTH=(\d+)", ln)
+                prev = int(m.group(1)) if m else 0
+            elif ln and not ln.startswith("#") and prev is not None:
+                if prev >= best_bw:
+                    best_bw, best_uri = prev, ln
+                prev = None
+        if best_uri:
+            child = urllib.parse.urljoin(m3u8_url, best_uri)
+            log(f"  主清单 → 选最高带宽子清单 ({best_bw//1000}kbps)")
+            return get_media_playlist(child, referer, cookie_header)
+    return body
+
+
+def cookie_header_from(cookies):
+    return "; ".join(f"{c['name']}={c['value']}" for c in cookies if c.get("value"))
+
+
+# ---------------------------------------------------------------- 基准测试
+
+def cmd_test(args):
+    rec, cookies = capture_fresh(args.url)
+    origin = urllib.parse.urljoin(rec["page"], "/")
+    ch = cookie_header_from(cookies)
+    m3u8_url = rec["url"]
+
+    log("\n[1/3] 拉取播放清单 ...")
+    body = get_media_playlist(m3u8_url, origin, ch)
+    _, frags = parse_media_playlist(body, m3u8_url)
+    log(f"  共 {len(frags)} 个分片，取前 {args.n} 个测速")
+
+    sample = [u for _, u in frags[: args.n]]
+
+    def fetch(u):
+        return len(http_get(u, origin, ch))
+
+    log("[2/3] 串行测速（1 个连接）...")
+    t0 = time.time()
+    b1 = sum(fetch(u) for u in sample[: 10])
+    t1 = time.time() - t0
+    seq_bps = b1 / t1
+    log(f"  {b1/1024:.0f} KiB / {t1:.1f}s = {seq_bps/1024:.0f} KiB/s")
+
+    log(f"[3/3] 并行测速（{args.workers} 个连接）...")
+    t0 = time.time()
+    with ThreadPoolExecutor(args.workers) as ex:
+        b2 = sum(ex.map(fetch, sample))
+    t2 = time.time() - t0
+    par_bps = b2 / t2
+    per_conn = par_bps / args.workers
+    ratio = par_bps / seq_bps if seq_bps else 0
+
+    log(f"  {b2/1024:.0f} KiB / {t2:.1f}s = {par_bps/1024:.0f} KiB/s "
+        f"（每连接 {per_conn/1024:.0f} KiB/s）")
+
+    log("\n" + "=" * 52)
+    if ratio >= 2.5:
+        verdict = f"✓ 加速比 {ratio:.1f}x —— 并行有效，值得做！"
+    elif ratio >= 1.5:
+        verdict = f"△ 加速比 {ratio:.1f}x —— 有收益但有限，可以做"
+    else:
+        verdict = f"✗ 加速比仅 {ratio:.1f}x —— 源站按账号限总带宽，并行无效"
+    log(verdict)
+    log("=" * 52)
+    return 0
+
+
+# ---------------------------------------------------------------- 并行下载
+
+def direct_audio_download(rec, cookies):
+    """音频直链（mp3/m4a/aac 等）单流下载，落盘到 downloads/。"""
+    ch = cookie_header_from(cookies)
+    url = rec["url"]
+    origin = urllib.parse.urljoin(rec["page"], "/")
+    title = xd.sanitize(rec["title"]) or "audio"
+    ext = url.lower().split("?")[0].rsplit(".", 1)[-1] or "mp3"
+    if not xd.DOWNLOAD_DIR.exists():
+        xd.DOWNLOAD_DIR.mkdir()
+    final = xd.DOWNLOAD_DIR / f"001_{title}.{ext}"
+    i = 2
+    while final.exists():
+        final = xd.DOWNLOAD_DIR / f"001_{title}_{i}.{ext}"
+        i += 1
+    log(f"\n[音频直链] 单流下载 {ext.upper()} ...")
+    t0 = time.time()
+    req = urllib.request.Request(
+        url,
+        headers={
+            "User-Agent": UA,
+            "Referer": origin,
+            **({"Cookie": ch} if ch else {}),
+        },
+    )
+    n = 0
+    with urllib.request.urlopen(req, timeout=60) as resp, open(final, "wb") as f:
+        while True:
+            chunk = resp.read(1024 * 256)
+            if not chunk:
+                break
+            f.write(chunk)
+            n += len(chunk)
+    log(f"✓ 完成: {final}  ({n/1024/1024:.1f} MiB, 耗时 {time.time()-t0:.1f}s)")
+    return str(final)
+
+
+def parallel_download(rec, cookies, args):
+    """对一条已抓到的 m3u8 记录执行并行下载。rec/cookies 由抓取阶段提供。"""
+    # 音频直链课程：不走 HLS 流程，直接单流下载
+    low_url = rec["url"].lower().split("?")[0]
+    if rec.get("kind", "").startswith("audio-") or low_url.endswith(
+        (".mp3", ".m4a", ".aac", ".wav", ".mka")
+    ):
+        return direct_audio_download(rec, cookies)
+    origin = urllib.parse.urljoin(rec["page"], "/")
+    ch = cookie_header_from(cookies)
+    m3u8_url = rec["url"]
+    ffmpeg = resolve_ffmpeg()
+
+    log("\n[1/5] 拉取播放清单 ...")
+    body = get_media_playlist(m3u8_url, origin, ch)
+    key_line, frags = parse_media_playlist(body, m3u8_url)
+    if args.max_fragments:
+        frags = frags[: args.max_fragments]
+    n = len(frags)
+    total_sec = sum(d for d, _ in frags)
+    log(f"  {n} 个分片 / {int(total_sec//60)} 分钟内容")
+
+    # 工作目录按课程 ID 分开：同课程重跑可续传，互不污染，无需预先删除
+    course_key = xd.extract_id(rec["page"]) or xd.sanitize(rec["title"])[:30] or "course"
+    WORK.mkdir(parents=True, exist_ok=True)
+    work = WORK / course_key
+
+    # 预取 AES 解密 key 存本地（只请求一次；ffmpeg 直接打开远程 key 会报错）
+    if key_line:
+        m = re.search(r'URI="([^"]+)"', key_line)
+        key_data = http_get(m.group(1), origin, ch)
+        if len(key_data) != 16:
+            log(f"! AES key 异常: 拿到 {len(key_data)} 字节（应为 16）。响应前 120 字节:")
+            log("  " + key_data[:120].decode("utf-8", "ignore"))
+            return 1
+        key_file = work / "key.bin"
+        key_file.parent.mkdir(parents=True, exist_ok=True)
+        key_file.write_bytes(key_data)
+        key_line = key_line.replace(m.group(1), str(key_file.resolve()))
+        log("  ✓ AES key 已预取到本地（16 字节）")
+
+    # [2/5] 多线程并行 HTTP 直取全部分片（已存在且非空的分片自动跳过 = 断点续传）
+    seg_dir = work / "segs"
+    seg_dir.mkdir(parents=True, exist_ok=True)
+    workers = max(2, args.workers)
+
+    def fetch_one(item):
+        idx, u = item
+        dest = seg_dir / f"seg_{idx:06d}.ts"
+        if dest.exists() and dest.stat().st_size > 0:
+            return idx, 0, None
+        try:
+            data = http_get(u, origin, ch, timeout=60)
+            dest.write_bytes(data)
+            return idx, len(data), None
+        except Exception as e:
+            try:
+                if dest.exists():
+                    dest.unlink()
+            except Exception:
+                pass
+            return idx, 0, f"{type(e).__name__}: {e}"
+
+    log(f"[2/5] 并行下载 {n} 个分片（{workers} 个连接，已完成的不重下）...")
+    items = list(enumerate(u for _, u in frags))
+    t0 = time.time()
+    got = skipped = 0
+    fails = []
+    for round_no in (1, 2):  # 失败分片第二轮重试一次
+        todo = items if round_no == 1 else [items[i] for i in fails]
+        if round_no == 2 and not fails:
+            break
+        if round_no == 2:
+            log(f"  第 1 轮有 {len(fails)} 片失败，重试 ...")
+            fails = []
+        fails = []
+        done_ct = 0
+        with ThreadPoolExecutor(max_workers=workers) as ex:
+            for idx, size, err in ex.map(fetch_one, todo):
+                done_ct += 1
+                if err:
+                    fails.append(idx)
+                    log(f"  ! seg_{idx:06d} 失败: {err}")
+                elif size == 0:
+                    skipped += 1
+                else:
+                    got += 1
+                if done_ct % 200 == 0:
+                    log(f"  ... {done_ct}/{len(todo)}")
+        if not fails:
+            break
+    dt = time.time() - t0
+    if fails:
+        log(f"! {len(fails)} 个分片两次尝试均失败（如 {fails[:5]}）。"
+            f"可直接重跑本命令续传（已完成的分片不会重下）。")
+        return 1
+    total_mb = sum(p.stat().st_size for p in seg_dir.glob("seg_*.ts")) / 1048576
+    log(f"  下载完成: 新取 {got} 片 / 续传跳过 {skipped} 片，"
+        f"共 {total_mb:.0f} MiB，耗时 {dt/60:.1f} 分钟"
+        f"（吞吐 {total_mb*1024/max(dt,0.001):.0f} KiB/s）")
+
+    # [3/5] 生成本地清单（指向本地分片与本地 key）
+    local_pl = work / "local.m3u8"
+    lines = [
+        "#EXTM3U",
+        "#EXT-X-VERSION:3",
+        f"#EXT-X-TARGETDURATION:{math.ceil(max(d for d, _ in frags))}",
+        "#EXT-X-MEDIA-SEQUENCE:0",
+    ]
+    if key_line:
+        lines.append(key_line)
+    for idx, (d, _) in enumerate(frags):
+        lines.append(f"#EXTINF:{d:.3f},")
+        lines.append(str((seg_dir / f"seg_{idx:06d}.ts").resolve()))
+    lines.append("#EXT-X-ENDLIST")
+    local_pl.write_text("\n".join(lines) + "\n", encoding="utf-8")
+
+    # [4/5] ffmpeg 本地解密 + 无损封装为 mp4
+    log("[4/5] ffmpeg 解密并封装为 mp4 ...")
+    title = xd.sanitize(rec["title"])[:60] or xd.extract_id(rec["page"])
+    if not xd.DOWNLOAD_DIR.exists():
+        xd.DOWNLOAD_DIR.mkdir()
+    final = xd.DOWNLOAD_DIR / f"001_{title}.mp4"
+    if final.exists():
+        final = xd.DOWNLOAD_DIR / f"001_{title}_parallel.mp4"
+    cmd = [
+        ffmpeg, "-y", "-hide_banner", "-loglevel", "error",
+        "-protocol_whitelist", "file,crypto",
+        "-allowed_extensions", "ALL",
+        "-i", str(local_pl),
+        "-c", "copy", "-movflags", "+faststart", str(final),
+    ]
+    res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        # TS→MP4 时 AAC 需要码流过滤，自动补一次
+        cmd = [c for c in cmd]
+        cmd[cmd.index("-c") + 2] = "copy"
+        cmd += ["-bsf:a", "aac_adtstoasc"]
+        res = subprocess.run(cmd, capture_output=True, text=True)
+    if res.returncode != 0:
+        log("! 解密/封装失败:\n" + (res.stderr or "")[-1500:])
+        return 1
+
+    # [5/5] 收尾：临时文件移入废纸篓（可恢复；沙箱拦截批量硬删除，故不走 rm）
+    log(f"\n✓ 完成: {final}  ({final.stat().st_size/1048576:.0f} MiB, 下载耗时 {dt/60:.1f} 分钟)")
+    if not args.keep_work:
+        try:
+            res = subprocess.run(
+                ["osascript", "-e",
+                 f'tell application "Finder" to delete (POSIX file "{work}" as alias)'],
+                capture_output=True, text=True, timeout=30,
+            )
+            if res.returncode == 0:
+                log("  （临时分片已移入废纸篓）")
+            else:
+                log(f"  （临时分片保留在 {work}，可手动清理）")
+        except Exception:
+            log(f"  （临时分片保留在 {work}，可手动清理）")
+    return 0
+
+
+def cmd_download(args):
+    """无界面抓取 + 并行下载（适合已登录、直接给链接的场景）。"""
+    rec, cookies = capture_fresh(args.url)
+    return parallel_download(rec, cookies, args)
+
+
+def cmd_guided(args):
+    """引导模式（和老版一样）：打开浏览器 → 用户登录/打开课程页 → 粘贴网址 → 并行下载。
+    浏览器全程保持打开，可反复粘贴多个网址；输入 q 退出。浏览器意外断开会自动重连。
+    """
+    if not xd.SESSION_DIR.exists():
+        xd.SESSION_DIR.mkdir()
+
+    with xd.sync_playwright() as p:
+        holder = {"ctx": None, "page": None, "seen": [], "diag": []}
+
+        def open_browser(announce=False):
+            if holder["ctx"] is not None:
+                try:
+                    holder["ctx"].close()
+                except Exception:
+                    pass
+            xd.clean_stale_session()
+            holder["ctx"] = xd.launch_context(p, headless=False)
+            holder["page"] = holder["ctx"].new_page()
+            holder["seen"], holder["diag"] = [], []
+            xd.install_hook(holder["page"], holder["seen"], holder["diag"])
+            try:
+                holder["page"].goto(
+                    "https://www.xiaoe-tech.com/", wait_until="domcontentloaded", timeout=60000
+                )
+            except Exception:
+                pass
+            if announce:
+                log("  ✓ 浏览器已重新打开，登录态已恢复。")
+
+        def ensure_alive():
+            if xd.is_page_alive(holder["page"]):
+                return
+            log("\n! 浏览器已断开，正在自动重连（无需重启脚本）...")
+            open_browser(announce=True)
+
+        open_browser()
+
+        log("\n" + "=" * 56)
+        log("  浏览器已打开，请先完成两件事：")
+        log("  1) 在里面登录你的小鹅通账号（扫码或手机号）")
+        log("  2) 打开你要下载的那节课，让它开始播放几秒")
+        log("  然后回到这里，粘贴浏览器地址栏里的网址，回车。")
+        log("  可以连续粘贴多个；浏览器全程不关；全部弄好输入 q 退出。")
+        log("=" * 56)
+
+        while True:
+            try:
+                raw = input("\n>>> 粘贴课程网址（输入 q 退出）: ").strip()
+            except EOFError:
+                log("\n输入已结束，退出。")
+                break
+            if raw.lower() in ("q", "quit", "exit", "退出"):
+                log("退出。浏览器现在可以关闭了。")
+                break
+            if not raw:
+                continue
+            urls = [u for u in re.split(r"[\s,，]+", raw) if u.startswith("http")]
+            if not urls:
+                log("没识别到 http 开头的网址，请重新粘贴。")
+                continue
+
+            for url in urls:
+                for attempt in range(2):
+                    ensure_alive()
+                    log(f"\n>>> 正在打开: {url}")
+                    holder["seen"].clear()
+                    holder["diag"].clear()
+                    page = holder["page"]
+                    try:
+                        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                        log(">>> 页面已打开，等待视频加载并尝试点击播放 ...")
+                        page.wait_for_timeout(8000)
+                        if xd.try_click_play(page):
+                            page.wait_for_timeout(8000)
+                        title = extract_real_title(page, url)
+                        for r in holder["seen"]:
+                            # 强制覆盖占位标题（Loading <网址> 不能当文件名）
+                            if is_placeholder_title(r["title"]):
+                                r["title"] = title
+                        page.wait_for_timeout(3000)
+                        break
+                    except Exception as e:
+                        msg = str(e)
+                        if "closed" in msg.lower() and attempt == 0:
+                            log("  ! 浏览器在操作中断开，正在重连后重试 ...")
+                            ensure_alive()
+                            continue
+                        log(f"  ! 打开页面失败: {msg}")
+                        break
+
+                records = xd.dedup_and_sort(holder["seen"])
+                if not records:
+                    log("\n没抓到 m3u8。把窗口内容截图发我，我按实际情况改规则。")
+                    continue
+                try:
+                    cookies = holder["ctx"].cookies()
+                except Exception:
+                    cookies = []
+                # 并行下载（浏览器保持打开）
+                parallel_download(records[0], cookies, args)
+
+            log("\n>>> 本节处理完毕，浏览器仍开着，可继续粘贴下一个网址。")
+
+        if holder["ctx"] is not None:
+            try:
+                xd.export_cookies(holder["ctx"])
+                holder["ctx"].close()
+            except Exception:
+                pass
+    return 0
+
+
+def main():
+    ap = argparse.ArgumentParser(description="小鹅通并行下载器 v2（实验性）")
+    sub = ap.add_subparsers(dest="cmd", required=True)
+
+    t = sub.add_parser("test", help="测试并行是否有效（加速比）")
+    t.add_argument("url", help="课程视频页 URL")
+    t.add_argument("--workers", type=int, default=6)
+    t.add_argument("--n", type=int, default=30, help="测速用的分片数")
+
+    # 下载相关子命令共享的参数
+    def add_dl_opts(parser):
+        parser.add_argument("--workers", type=int, default=8, help="并行连接数（默认 8）")
+        parser.add_argument("--max-fragments", type=int, default=0, help="只下前 N 个分片（冒烟测试用）")
+        parser.add_argument("--keep-work", action="store_true", help="保留中间分片文件")
+
+    g = sub.add_parser("guided", help="引导模式（推荐）：打开浏览器，用户登录后粘贴网址，全程不关")
+    add_dl_opts(g)
+
+    d = sub.add_parser("download", help="直接给链接的无界面下载")
+    d.add_argument("url", help="课程视频页 URL")
+    add_dl_opts(d)
+
+    args = ap.parse_args()
+    if args.cmd == "test":
+        sys.exit(cmd_test(args))
+    elif args.cmd == "guided":
+        sys.exit(cmd_guided(args))
+    elif args.cmd == "download":
+        sys.exit(cmd_download(args))
+
+
+if __name__ == "__main__":
+    try:
+        main()
+    except KeyboardInterrupt:
+        log("\n已中断")
+        sys.exit(0)
