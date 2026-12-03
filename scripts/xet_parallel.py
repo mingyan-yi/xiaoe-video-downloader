@@ -496,15 +496,48 @@ def run_column_batch(page, ctx, url, args, seen_holder):
         log(f"  ! 打开目录页失败: {e}")
         return
 
-    # 卡片选择器：专栏是 .content-box，ecourse 详情页可能是 catalog/item 等，自动探测
-    CARD_SELS = [".content-box", "[class*='catalog'] [class*='item']", "[class*='chapter']", "[class*='lesson']", "[class*='section'] [class*='item']"]
+    # 卡片选择器：专栏是 .content-box；ecourse 是「章节(chapter) > 小节」两级结构，
+    # 小节条目在 catalog/item 一类容器里。**绝不能把 [class*='chapter'] 当卡片**——
+    # 它是章节容器，innerText 是「开班仪式(1小节)」这种标题，会把 2 个章节误当小节。
+    CARD_SELS = [".content-box", "[class*='catalog'] [class*='item']",
+                 "[class*='lesson']", "[class*='section'] [class*='item']"]
+
+    def expand_chapters():
+        """展开 ecourse 里折叠的章节。判断依据：章节 innerText 若已含「01. xxx」小节行，
+        说明已展开，跳过；只有标题行（如「神经心理学概论(8小节)」）的才点击展开。"""
+        try:
+            n = page.evaluate(
+                """() => {
+                    let clicked = 0;
+                    document.querySelectorAll('[class*="chapter"], [class*="section"]').forEach(el => {
+                        const t = (el.innerText || '').trim();
+                        if (!t || t.length > 400) return;
+                        if (!/[(（]\\s*\\d+\\s*小节\\s*[)）]/.test(t)) return;
+                        const lines = t.split('\\n').map(s => s.trim()).filter(Boolean);
+                        const hasLessonLine = lines.some(l => /^\\d+[.、]\\s*\\S/.test(l));
+                        if (hasLessonLine) return;   // 已展开，别点（点了会收起）
+                        try { el.click(); clicked++; } catch (e) {}
+                    });
+                    return clicked;
+                }"""
+            )
+            if n:
+                log(f"  (展开 {n} 个折叠章节)")
+                page.wait_for_timeout(2000)
+        except Exception:
+            pass
+
+    if is_ecourse:
+        expand_chapters()
+
+    min_n = 1 if is_ecourse else 2  # ecourse 单章节可能只有 1 小节
     card_sel = CARD_SELS[0]
     ok = False
     for i in range(150):
         for sel in CARD_SELS:
             try:
                 n = page.locator(sel).count()
-                if n >= 2:  # 至少 2 个才像目录（避免单个播放器被当卡片）
+                if n >= min_n:
                     card_sel = sel
                     log(f"  [{i*2}s] 目录已加载（{sel}，{n} 个）")
                     ok = True
@@ -513,10 +546,12 @@ def run_column_batch(page, ctx, url, args, seen_holder):
                 pass
         if ok:
             break
+        if is_ecourse and i in (5, 15):   # 10s/30s 还没出来，再试一次展开
+            expand_chapters()
         time.sleep(2)
     if not ok:
         log("  ! 等待目录加载超时。请在弹出的浏览器里登录后，重新粘贴目录网址。")
-        log("  ! 若已登录仍超时，把浏览器里课程列表区域的截图发我，我按实际结构改选择器。")
+        log("  ! 若是多章节课程，请在浏览器里把每个章节标题点开（让小节显示出来）再重粘。")
         return
 
     total = xcol.scroll_all(page, card_sel)
@@ -534,15 +569,26 @@ def run_column_batch(page, ctx, url, args, seen_holder):
         }""",
         card_sel,
     )
-    # 清洗标题：ecourse 卡片 innerText 混进了「直播|支持回放|已学完」「视频|79分钟」等状态尾巴
+    # 清洗标题 + 剔除章节头噪音（「xxx(8小节)」这种不是小节）
+    cleaned = []
     for it in items:
-        t = it.get("title", "") or ""
+        t = (it.get("title") or "").strip()
         t = re.split(r"\s*(?:直播|视频|音频)\s*\|", t)[0]       # 去状态尾巴
         t = re.sub(r"\|\s*(?:已学完|支持回放).*$", "", t)        # 兼容状态在前
         t = re.sub(r"^\d+[\.、]\s*", "", t).strip()              # 去开头课程序号（no 已经有）
-        it["title"] = t or (it.get("title") or "未命名")
+        if not t or re.search(r"[(（]\s*\d+\s*小节\s*[)）]", t) \
+                or re.fullmatch(r"(已学完|未开始|学习中|未命名|无|直播|视频|音频)", t):
+            continue                                            # 章节头/纯状态词/空标题丢弃
+        it["title"] = t
+        it["index"] = len(cleaned)                              # 重排序号，保证与卡片位置对齐
+        cleaned.append(it)
+    if cleaned:
+        items = cleaned
 
     log(f"  下滑加载完成，共 {len(items)} 条")
+    if is_ecourse and len(items) < 2:
+        log("  ! 只识别到 1 个小节，章节可能没展开。若课程有更多小节，"
+            "请在浏览器里点开章节标题（让小节显示出来）后重新粘贴网址。")
 
     xcol.LINKS_JSON.write_text(
         json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8"
