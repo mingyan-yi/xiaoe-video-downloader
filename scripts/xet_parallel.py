@@ -473,6 +473,141 @@ def cmd_download(args):
     return parallel_download(rec, cookies, args)
 
 
+def run_column_batch(page, ctx, url, args):
+    """粘贴的是专栏目录页：抓清单 → 用户确认 → 自动逐节下载。
+
+    复用 xet_column 的核心函数（scroll_all / grab_one / progress），但直接跑在
+    guided 模式已打开的浏览器会话里，无需重新登录。
+    """
+    import xet_column as xcol  # 惰性导入：xet_column 顶层 import 了本模块，避免循环依赖
+
+    log(">>> 检测到专栏目录页，自动进入批量模式 ...")
+    try:
+        page.goto(url, wait_until="domcontentloaded", timeout=60000)
+    except Exception as e:
+        log(f"  ! 打开目录页失败: {e}")
+        return
+
+    # 等目录卡片出现（登录态短期，可能要用户在浏览器里重新登录这个商品）
+    ok = False
+    for i in range(150):
+        try:
+            if page.locator(".content-box").count() > 0:
+                log(f"  [{i*2}s] 目录已加载")
+                ok = True
+                break
+        except Exception:
+            pass
+        time.sleep(2)
+    if not ok:
+        log("  ! 等待目录加载超时。请在弹出的浏览器里登录后，重新粘贴目录网址。")
+        return
+
+    total = xcol.scroll_all(page)
+    log(f"  下滑加载完成，共 {total} 条")
+
+    items = page.evaluate(
+        """() => {
+            const boxes = Array.from(document.querySelectorAll('.content-box'));
+            return boxes.map((b, i) => {
+                const t = b.querySelector('.content-title');
+                const tag = b.querySelector('.course-tag');
+                return {
+                    index: i,
+                    title: (t ? t.innerText : '').trim(),
+                    type: (tag ? tag.innerText : '').trim()
+                };
+            });
+        }"""
+    )
+    xcol.LINKS_JSON.write_text(
+        json.dumps(items, ensure_ascii=False, indent=2), encoding="utf-8"
+    )
+
+    videos = [it for it in items if it.get("type") == "视频"]
+    log(f"\n清单共 {len(items)} 条，其中视频 {len(videos)} 条（图文自动跳过）:")
+    for it in videos:
+        log(f"  {it['index'] + 1:3d}. {it['title'][:50]}")
+
+    raw = input(
+        "\n>>> 确认下载输入 y；可顺便指定文件夹名，如「y 我的专栏」（回车/其他键取消）: "
+    ).strip()
+    parts = raw.split()
+    if not parts or parts[0].lower() != "y":
+        log("已取消，返回粘贴。")
+        return
+    out_name = parts[1] if len(parts) > 1 else "专栏课程"
+
+    dom_index = {it["index"] + 1: pos for pos, it in enumerate(items)}
+    out_dir = xd.DOWNLOAD_DIR / out_name
+    if not out_dir.exists():
+        out_dir.mkdir(parents=True, exist_ok=True)
+    old_dd = xd.DOWNLOAD_DIR
+    xd.DOWNLOAD_DIR = out_dir
+    log(f"\n输出目录: {out_dir}")
+
+    done = xcol.load_progress()
+    for f in out_dir.glob("*.mp4"):
+        m = re.match(r"(\d+)_", f.name)
+        if m:
+            done.add(int(m.group(1)))
+    todos = [c for c in xcol.load_courses() if c["no"] not in done]
+    log(f"待下载: {len(todos)} 节（已完成 {len(done)} 节自动跳过）")
+
+    class BatchArgs:
+        workers = args.workers
+        max_fragments = 0
+        keep_work = False
+
+    seen_holder = []
+    try:
+        for k, c in enumerate(todos, 1):
+            log("\n" + "=" * 60)
+            log(f"[{k}/{len(todos)}] 第 {c['no']} 节: {c['title']}")
+            log("=" * 60)
+            di = dom_index.get(c["no"])
+            if di is None:
+                log("  ! 找不到对应卡片，跳过")
+                continue
+            if "/video/" in page.url or "/column/" not in page.url:
+                try:
+                    page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                    page.wait_for_timeout(2500)
+                    xcol.scroll_all(page)
+                except Exception as e:
+                    log(f"  ! 回目录失败: {e}")
+
+            rec = xcol.grab_one(page, di, seen_holder)
+            if not rec:
+                log("  ! 没抓到媒体，跳过（重跑本目录网址可续传）")
+                done.add(c["no"])
+                xcol.save_progress(done)
+                continue
+            rec["title"] = c["title"]  # 目录标题更准
+            try:
+                rc = parallel_download(rec, rec.get("cookies", []), BatchArgs())
+                if rc == 0:
+                    done.add(c["no"])
+                    xcol.save_progress(done)
+                    log(f"  ✓ 第 {c['no']} 节完成")
+                else:
+                    log(f"  ! 第 {c['no']} 节下载返回 {rc}，重跑可续传")
+            except Exception as e:
+                log(f"  ! 第 {c['no']} 节下载异常: {e}")
+            try:
+                page.goto(url, wait_until="domcontentloaded", timeout=60000)
+                page.wait_for_timeout(2000)
+                xcol.scroll_all(page)
+            except Exception:
+                pass
+    finally:
+        xd.DOWNLOAD_DIR = old_dd  # 恢复全局输出目录，不影响后续单集下载
+
+    log("\n" + "=" * 60)
+    log(f"批量结束。完成 {len(done)} 节，成片在: {out_dir}")
+    log("=" * 60)
+
+
 def cmd_guided(args):
     """引导模式（和老版一样）：打开浏览器 → 用户登录/打开课程页 → 粘贴网址 → 并行下载。
     浏览器全程保持打开，可反复粘贴多个网址；输入 q 退出。浏览器意外断开会自动重连。
@@ -512,11 +647,13 @@ def cmd_guided(args):
         open_browser()
 
         log("\n" + "=" * 56)
-        log("  浏览器已打开，请先完成两件事：")
-        log("  1) 在里面登录你的小鹅通账号（扫码或手机号）")
-        log("  2) 打开你要下载的那节课，让它开始播放几秒")
-        log("  然后回到这里，粘贴浏览器地址栏里的网址，回车。")
-        log("  可以连续粘贴多个；浏览器全程不关；全部弄好输入 q 退出。")
+        log("  浏览器已打开。请先在里面登录你的小鹅通账号，")
+        log("  然后把网址粘贴到这里——粘贴什么自动干什么：")
+        log("    · 课程页网址(/course/video/) → 并行加速下载")
+        log("    · 音频课网址(/course/audio/) → 直接下载 mp3/m4a")
+        log("    · 课程详情页(/course/ecourse/) → 自动点进小节播放再下载")
+        log("    · 专栏目录页(/course/column/) → 抓清单确认后整包批量下载")
+        log("  可连续粘贴多个（粘重了会自动拆开）；浏览器全程不关；输入 q 退出。")
         log("=" * 56)
 
         while True:
@@ -530,12 +667,24 @@ def cmd_guided(args):
                 break
             if not raw:
                 continue
+            # 修复「两个网址粘在一起」：...mode=0https://... 中间没有分隔符时切开
+            # 若 http(s):// 前面紧挨着非空白字符，说明是粘连的第二个网址，在其前插入换行
+            raw = re.sub(r"([^\s,，])(https?://)", r"\1\n\2", raw)
             urls = [u for u in re.split(r"[\s,，]+", raw) if u.startswith("http")]
             if not urls:
                 log("没识别到 http 开头的网址，请重新粘贴。")
                 continue
+            if len(urls) > 1:
+                log(f"  (已自动拆出 {len(urls)} 个网址，逐个处理)")
 
             for url in urls:
+                # 专栏目录页：自动批量模式（先出清单确认再下）
+                if "/p/course/column/" in url:
+                    ensure_alive()
+                    run_column_batch(holder["page"], holder["ctx"], url, args)
+                    log("\n>>> 本节处理完毕，浏览器仍开着，可继续粘贴下一个网址。")
+                    continue
+
                 for attempt in range(2):
                     ensure_alive()
                     log(f"\n>>> 正在打开: {url}")
@@ -566,7 +715,14 @@ def cmd_guided(args):
 
                 records = xd.dedup_and_sort(holder["seen"])
                 if not records:
-                    log("\n没抓到 m3u8。把窗口内容截图发我，我按实际情况改规则。")
+                    log("\n没抓到媒体。排查提示：")
+                    if holder["diag"]:
+                        log("  页面发出过的媒体相关请求（说明走的是哪种格式）：")
+                        for u in holder["diag"][:15]:
+                            log(f"    - {u[:170]}")
+                    else:
+                        log("  页面连媒体请求都没发：多半是这个商品登录态失效，")
+                        log("  请在浏览器里手动点一下播放或重新登录后重试。")
                     continue
                 try:
                     cookies = holder["ctx"].cookies()

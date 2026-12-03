@@ -245,6 +245,22 @@ def try_click_play(page):
                 return True
         except Exception:
             pass
+    # ecourse/聚合详情页：需先点目录里的第一个小节才会加载播放器
+    for sel in [
+        ".content-box",
+        "[class*='catalog'] [class*='item']",
+        "[class*='chapter']",
+        "[class*='lesson']",
+        "li[class*='list']",
+    ]:
+        try:
+            el = page.locator(sel).first
+            if el.is_visible(timeout=1000):
+                el.click(timeout=1500)
+                log(f"  (已点击目录小节: {sel})")
+                return True
+        except Exception:
+            pass
     # 兜底：JS 直接触发媒体播放（音频课页面常无可见按钮）
     try:
         n = page.evaluate(

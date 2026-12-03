@@ -4,6 +4,9 @@
 #   · 课程页(/course/video/) → 并行加速下载 MP4（5-7 倍速）
 #   · 音频课(/course/audio/) → 直接下载 mp3/m4a
 #   · 专栏目录页(/course/column/) → 抓清单确认后整包批量下载
+#
+# 历史专栏网址（粘贴这个可直接批量续传坐禅操作练习）：
+#   https://apporrfwkpb5562.h5.xet.pomoho.com/p/course/column/p_626b5c4fe4b09dda1261e1bb?product_id=p_61cb17e6e4b04e6a2eb1ba19
 
 # 双击启动时 PATH 很精简，手动补全（uv 可能在 ~/.local/bin 或 homebrew）
 export PATH="$HOME/.local/bin:/opt/homebrew/bin:/usr/local/bin:$PATH"
@@ -34,8 +37,9 @@ echo "  马上会自动打开浏览器，请先在里面登录小鹅通账号。
 echo "  然后把网址粘贴到这个窗口（粘贴什么自动干什么）："
 echo "    · 课程页网址   → 并行加速下载，5-7 倍速"
 echo "    · 音频课网址   → 直接下载 mp3/m4a"
+echo "    · 课程详情/ecourse → 自动点进小节播放再下载"
 echo "    · 专栏目录网址 → 先列清单给你确认，确认后整包自动下完"
-echo "  可以连续粘贴多个；浏览器全程不关；全部弄好输入 q 退出。"
+echo "  可以连续粘贴多个（粘重了会自动拆开）；浏览器全程不关；输入 q 退出。"
 echo "------------------------------------------------------------"
 
 uv run python xet_parallel.py guided
